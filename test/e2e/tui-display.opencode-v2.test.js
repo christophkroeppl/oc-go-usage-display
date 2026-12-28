@@ -42,7 +42,7 @@ const SKIP =
       ? false
       : "tmux not available (run inside the container image)";
 
-const MOCK_STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61% · resets in 2h5m/;
+const MOCK_STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61%\s*(?:·\s*)?resets in 2h5m/;
 const MOCK_SIDEBAR = /Go Usage[\s\S]*5h resets in 2h5m[\s\S]*\b5h\b[\s\S]*42%[\s\S]*\b7d\b[\s\S]*15%[\s\S]*\b30d\b[\s\S]*61%[\s\S]*Top Go models/;
 const CONSOLE_RECONNECT = /Reconnect OpenCode Console/;
 

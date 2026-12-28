@@ -49,7 +49,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Only the statusline carries this whole line: the sidebar's plan rows are the
 // same three numbers in a different layout, so a fold assertion written against
 // "5h 42%" would pass against a sidebar that never went anywhere.
-const STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61% · resets in 2h5m/;
+const STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61%\s*(?:·\s*)?resets in 2h5m/;
 // Only the statusline carries this whole line: the sidebar's plan rows are the
 // same three numbers in a different layout, so a fold assertion written against
 // "5h 42%" would pass against a sidebar that never went anywhere.

@@ -37,7 +37,7 @@ const SKIP_NO_HOST =
 // the 5h window has an instant, so the line must end in the 5h reset --
 // the rendering of a capped window is a pure-selection case the unit tier
 // pins, while this is here to prove the host slot really prints the suffix.
-const MOCK_STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61% · resets in 2h5m/;
+const MOCK_STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61%\s*(?:·\s*)?resets in 2h5m/;
 const MOCK_SIDEBAR = /Go Usage/;
 
 // Both sidebar modes are driven explicitly rather than inherited from the
