@@ -99,16 +99,16 @@
     }
   },
   "devDependencies": {
-    "@kilocode/plugin": "^7.8.40",
+    "@kilocode/plugin": "^7.11.3",
     "@opencode-ai/plugin": "^1.19.6",
-    "@opencode/plugin": "^2.5.1",
+    "@opencode/plugin": "^2.6.7",
     "@opentui/keymap": "0.5.11",
     "@opentui/solid": "0.5.11",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/node": "^22.20.8",
     "esbuild": "^0.28.2",
     "oxfmt": "^0.73.0",
-    "oxlint": "^1.98.0",
+    "oxlint": "^1.100.0",
     "solid-js": "1.9.15",
     "typescript": "^6.0.3"
   }
