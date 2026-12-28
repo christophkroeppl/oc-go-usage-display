@@ -7,17 +7,21 @@
 //     named from `tui.json`/`opencode.jsonc`;
 //   * the slot surface paints once at mount and never repaints on a signal,
 //     so the panel paints by remounting (see src/v2/tui.tsx);
-//   * a session exists only after the first prompt, and the slot input carries
-//     that session id -- the sidebar is deliberately absent on the home screen;
+//   * the sidebar is deliberately absent on the home screen, so the TUI is
+//     booted into a session (`--session`) whose id the slot input carries;
+//   * submitting a prompt from the home screen races the configured-model
+//     catalog: when the prompt lands first, the turn runs under the default
+//     model and the plugin's provider gate correctly paints nothing;
 //   * the TUI runs `--standalone` (a private server), because the shared
 //     background service binds one fixed port per config root and a second TUI
 //     in the same container would find it taken.
 //
 // The plugin is installed through the real `oc-go-usage-display-init` CLI, so
 // this exercises the discovery layout the installer writes, not a hand-built
-// fixture. Usage is mocked (`OPENCODE_OC_GO_MOCK=1`); the `opencode-go`
-// provider points at a closed local port, so the probe message fails fast and
-// never reaches a network.
+// fixture. Usage is mocked (`OPENCODE_OC_GO_MOCK=1`). The probe session is
+// created through the server API with its model pinned to `opencode-go/test`
+// and no message is ever sent, so no provider request is made at all -- the
+// closed-port `baseURL` below is belt-and-braces, not the mechanism.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -25,9 +29,9 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { findOpencodeV2Binary } from "../helpers/opencode-v2.js";
+import { findOpencodeV2Binary, startOpencodeV2Server } from "../helpers/opencode-v2.js";
 import { makeConfigDir } from "../helpers/tmp.js";
-import { hasTmux, makeTuiEnv, settleScreen, TuiSession } from "../helpers/tui.js";
+import { hasTmux, makeTuiEnv, TuiSession } from "../helpers/tui.js";
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BINARY = findOpencodeV2Binary();
@@ -40,31 +44,22 @@ const SKIP =
 
 const MOCK_STATUSLINE = /Go 5h 42% \| 7d 15% \| 30d 61% · resets in 2h5m/;
 const MOCK_SIDEBAR = /Go Usage[\s\S]*5h resets in 2h5m[\s\S]*\b5h\b[\s\S]*42%[\s\S]*\b7d\b[\s\S]*15%[\s\S]*\b30d\b[\s\S]*61%[\s\S]*Top Go models/;
-const PROMPT_READY = /Ask anything/;
-const CONNECT_DIALOG = /Connect an integration/;
+const CONSOLE_RECONNECT = /Reconnect OpenCode Console/;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The probe's only job is to create a session, and v2 creates one before it
-// asks the provider for an answer. The provider points at a closed port, so
-// that request fails and v2 raises a modal "Connect an integration" panel that
-// covers both slots. It can land before or after the plugin's first paint, so
-// Escape cancels the request and the wait keeps polling; a paint that only
-// counts before the modal opens would be a race, not a display.
 async function waitForPainted(session, matcher, { timeoutMs = 180000 } = {}) {
   const deadline = Date.now() + timeoutMs;
-  let lastEscape = 0;
   while (Date.now() < deadline) {
     const pane = session.capture();
+    if (CONSOLE_RECONNECT.test(pane)) {
+      throw new Error(`v2 session used the default provider\n--- last pane ---\n${pane}`);
+    }
     if (matcher(pane)) {
       await sleep(500);
       const confirm = session.capture();
       if (matcher(confirm)) return confirm;
       continue;
-    }
-    if (CONNECT_DIALOG.test(pane) && Date.now() - lastEscape > 2000) {
-      session.sendKeys("Escape");
-      lastEscape = Date.now();
     }
     await sleep(500);
   }
@@ -87,6 +82,34 @@ function writeHostConfig(configDir) {
     model: "opencode-go/test",
   };
   fs.writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`);
+}
+
+async function createProbeSession({ env }) {
+  const server = await startOpencodeV2Server({ binary: BINARY, cwd: REPO_DIR, env, timeoutMs: 60000 });
+  try {
+    const basic = Buffer.from(`opencode:${server.password}`, "utf8").toString("base64");
+    const response = await fetch(`${server.url}/api/session`, {
+      method: "POST",
+      headers: { Authorization: `Basic ${basic}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "usage-display-probe",
+        model: { id: "test", providerID: "opencode-go" },
+      }),
+    });
+    const body = await response.text();
+    assert.ok(response.ok, `session create failed: HTTP ${response.status}: ${body}`);
+    const session = JSON.parse(body).data;
+    assert.ok(session, `session create returned no session: ${body}`);
+    assert.equal(session.model?.providerID, "opencode-go", `probe session model was not pinned: ${body}`);
+    assert.equal(session.model?.id, "test", `probe session model was not pinned: ${body}`);
+    assert.ok(
+      typeof session.id === "string" && session.id.startsWith("ses"),
+      `probe session id is malformed: ${body}`,
+    );
+    return session.id;
+  } finally {
+    server.stop();
+  }
 }
 
 test("opencode-v2 TUI displays the mock usage in sidebar and statusline", { skip: SKIP, timeout: 420000 }, async (t) => {
@@ -117,20 +140,20 @@ test("opencode-v2 TUI displays the mock usage in sidebar and statusline", { skip
     "init must deploy the discovered TUI half",
   );
   writeHostConfig(tmp.configDir);
+  const sessionId = await createProbeSession({ env });
 
   // A private server, not the shared background service: two TUIs in one
   // container would otherwise race for the service's fixed port, and the first
   // test's daemon would still hold it when the second boots.
-  const session = new TuiSession({ binary: BINARY, args: ["--standalone"], env, cwd: REPO_DIR, label: "tui-v2" });
+  const session = new TuiSession({
+    binary: BINARY,
+    args: ["--standalone", "--session", sessionId],
+    env,
+    cwd: REPO_DIR,
+    label: "tui-v2",
+  });
   t.after(() => session.stop());
   session.start();
-
-  const ready = await settleScreen(session, PROMPT_READY, { timeoutMs: 180000 });
-  assert.ok(ready, `v2 TUI did not reach the prompt\n--- last pane ---\n${session.capture()}`);
-
-  // The first submitted prompt is what creates the session whose id the slot
-  // input carries; without it the plugin correctly paints nothing.
-  session.sendKeys("usage-display-probe", "Enter");
 
   const screen = await waitForPainted(
     session,
@@ -164,20 +187,17 @@ test("opencode-v2 TUI paints the sidebar again after the usage tick remounts it"
   );
   assert.equal(install.status, 0, `init failed:\n${install.stderr}`);
   writeHostConfig(tmp.configDir);
+  const sessionId = await createProbeSession({ env });
 
   const session = new TuiSession({
     binary: BINARY,
-    args: ["--standalone"],
+    args: ["--standalone", "--session", sessionId],
     env,
     cwd: REPO_DIR,
     label: "tui-v2-tick",
   });
   t.after(() => session.stop());
   session.start();
-
-  const ready = await settleScreen(session, PROMPT_READY, { timeoutMs: 180000 });
-  assert.ok(ready, `v2 TUI did not reach the prompt\n--- last pane ---\n${session.capture()}`);
-  session.sendKeys("usage-display-probe", "Enter");
 
   const first = await waitForPainted(
     session,
