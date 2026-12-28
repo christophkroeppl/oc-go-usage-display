@@ -2,7 +2,7 @@
 #
 # The v2 binary is copied from its release image. `COPY --from` cannot expand an
 # ARG, so the image is pinned through a named stage instead.
-ARG OPENCODE_V2_VERSION=2.2.0
+ARG OPENCODE_V2_VERSION=2.6.7
 FROM ghcr.io/anomalyco/opencode:${OPENCODE_V2_VERSION} AS opencode-v2
 
 FROM oven/bun:1.4.2-alpine
