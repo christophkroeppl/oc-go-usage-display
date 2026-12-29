@@ -373,3 +373,38 @@ test("dev-config-snapshot: restore from an old manifest warns about unmanaged kn
     tmp.cleanup();
   }
 });
+
+test("dev-config-snapshot: snapshots are private, and a planted default root is refused", () => {
+  const tmp = makeTempDir();
+  try {
+    const configDir = path.join(tmp.dir, "config");
+    fs.mkdirSync(configDir);
+    fs.writeFileSync(path.join(configDir, "oc-go-usage-display.json"), '{ "secret": "x" }\n', { mode: 0o644 });
+    const tmpRoot = path.join(tmp.dir, "shared-tmp");
+    fs.mkdirSync(tmpRoot);
+    const run = () =>
+      spawnSync("bash", ["-c", 'umask 022; exec bash "$@"', "_", SNAPSHOT_SCRIPT, "save", "--config-dir", configDir], {
+        env: { PATH: process.env.PATH, HOME: path.join(tmp.dir, "home"), TMPDIR: tmpRoot },
+        encoding: "utf8",
+      });
+
+    const saved = run();
+    assert.equal(saved.status, 0, saved.stderr);
+    const snapshot = saved.stdout.trim();
+    const root = path.join(tmpRoot, "oc-go-usage-display-backup");
+    for (const dir of [root, snapshot, path.join(snapshot, "files")]) {
+      assert.equal(fs.statSync(dir).mode & 0o077, 0, `${dir} must not be open to other users`);
+    }
+
+    fs.rmSync(root, { recursive: true });
+    const elsewhere = path.join(tmp.dir, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.symlinkSync(elsewhere, root);
+    const refused = run();
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /symlinked default backup dir/);
+    assert.deepStrictEqual(fs.readdirSync(elsewhere), []);
+  } finally {
+    tmp.cleanup();
+  }
+});

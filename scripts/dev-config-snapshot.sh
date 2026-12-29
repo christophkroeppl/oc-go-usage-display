@@ -79,13 +79,28 @@ if [[ "$KILO_INCLUDED" == "1" ]]; then
 fi
 
 if [[ "$MODE" == "save" ]]; then
-  [[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="${TMPDIR:-/tmp}/oc-go-usage-display-backup"
+  BACKUP_DEFAULT=0
+  if [[ -z "$BACKUP_DIR" ]]; then
+    BACKUP_DEFAULT=1
+    BACKUP_DIR="${TMPDIR:-/tmp}/oc-go-usage-display-backup"
+  fi
   BACKUP_ABS="$(abspath "$BACKUP_DIR")"
   case "$BACKUP_ABS" in ""|/|//) die "refusing unsafe backup dir '$BACKUP_DIR'" ;; esac
   [[ "$BACKUP_ABS" != "$CONFIG_ABS" ]] || die "backup dir must differ from config dir"
   [[ "$BACKUP_ABS" != "$KILO_CONFIG_ABS" ]] || die "backup dir must differ from kilo config dir"
+  # The snapshot can hold the credentials file, and the default root sits in a
+  # shared /tmp under a fixed name: keep everything private to this user, and
+  # never write through a root someone else planted there.
+  umask 077
+  mkdir -p "$BACKUP_ABS"
+  [[ -O "$BACKUP_ABS" ]] || die "backup dir is not owned by you: $BACKUP_ABS"
+  if [[ "$BACKUP_DEFAULT" == "1" ]]; then
+    [[ ! -L "$BACKUP_ABS" ]] || die "refusing symlinked default backup dir: $BACKUP_ABS"
+    chmod 700 "$BACKUP_ABS"
+  fi
   SNAPSHOT="$BACKUP_ABS/$(date +%Y%m%d-%H%M%S)-$$"
-  mkdir -p "$SNAPSHOT/files"
+  mkdir "$SNAPSHOT"
+  mkdir "$SNAPSHOT/files"
   : > "$SNAPSHOT/manifest"
   ENTRIES=("${RELS[@]}")
   if [[ "$KILO_INCLUDED" == "1" ]]; then
