@@ -57,8 +57,9 @@ function makeFakeRepo(root, { stale = true, buildable = true } = {}) {
     if (stale) fs.utimesSync(bundle, past, past);
     else fs.utimesSync(bundle, now, now);
   }
-  const srcFile = path.join(repo, "src", "index.ts");
-  if (!stale) fs.utimesSync(srcFile, past, past);
+  if (!stale) {
+    for (const name of fs.readdirSync(path.join(repo, "src"))) fs.utimesSync(path.join(repo, "src", name), past, past);
+  }
   return repo;
 }
 
