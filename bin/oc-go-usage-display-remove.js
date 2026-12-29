@@ -11,6 +11,7 @@ import {
   exitWithError,
   guardArgs,
   hostDirFromArgv,
+  preflightConfigs,
   removePluginFiles,
   removeServerEntry,
   removeTuiEntry,
@@ -20,6 +21,7 @@ import {
 try {
   const argv = guardArgs("remove");
   const targets = resolveRemoveTargets(argv);
+  preflightConfigs(targets.map((host) => ({ host, configDir: hostDirFromArgv(host, argv) })));
 
   for (const host of targets) {
     const configDir = hostDirFromArgv(host, argv);

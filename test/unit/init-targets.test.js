@@ -79,7 +79,11 @@ test("a struck-through host is de-emphasised but stays selectable by number", ()
 test("ANSI strike-through is emitted only when color is on", () => {
   const plain = hostLabel({ host: "kilo", onPath: false }, false);
   const colored = hostLabel({ host: "kilo", onPath: false }, true);
-  assert.equal(plain.includes("\u001B["), false, `plain label must carry no ANSI: ${JSON.stringify(plain)}`);
+  assert.equal(
+    plain.includes("\u001B["),
+    false,
+    `plain label must carry no ANSI: ${JSON.stringify(plain)}`,
+  );
   assert.equal(colored, `${ANSI_STRIKE}kilo${ANSI_RESET}  (binary not on PATH)`);
   assert.equal(ANSI_STRIKE, "\u001B[9m");
   // A host on PATH is never struck, colored or not.
@@ -90,13 +94,19 @@ test("ANSI strike-through is emitted only when color is on", () => {
 
 test("the rendered prompt is plain text without a TTY and marked with one", () => {
   const plain = renderTargetPrompt(ONLY_OPENCODE, { color: false });
-  assert.equal(plain, [
-    "Install the plugin into which host(s)?",
-    "  1) opencode",
-    "  2) kilo  (binary not on PATH)",
-    "Install for [1] (Enter = default, or list numbers e.g. 1,2): ",
-  ].join("\n"));
-  assert.ok(!renderTargetPrompt(ONLY_OPENCODE, { color: true }).includes("  2) kilo  (binary"), "color must mark the host only");
+  assert.equal(
+    plain,
+    [
+      "Install the plugin into which host(s)?",
+      "  1) opencode",
+      "  2) kilo  (binary not on PATH)",
+      "Install for [1] (Enter = default, or list numbers e.g. 1,2): ",
+    ].join("\n"),
+  );
+  assert.ok(
+    !renderTargetPrompt(ONLY_OPENCODE, { color: true }).includes("  2) kilo  (binary"),
+    "color must mark the host only",
+  );
 });
 
 // --- the non-interactive path: safe default, no hang ---
@@ -120,7 +130,10 @@ test("parseTargetList keeps its documented semantics", () => {
   assert.deepStrictEqual(parseTargetList(" kilo  opencode "), ["kilo", "opencode"]);
   assert.deepStrictEqual(parseTargetList("kilo,kilo"), ["kilo"]);
   assert.throws(() => parseTargetList("vim"), /unknown target/);
-  assert.throws(() => parseTargetList("   "), /--target requires opencode, opencode-v2, kilo, or all/);
+  assert.throws(
+    () => parseTargetList("   "),
+    /--target requires opencode, opencode-v2, kilo, or all/,
+  );
 });
 
 test("parseTargetChoice still rejects non-canonical and out-of-range answers", () => {
@@ -134,7 +147,10 @@ test("parseTargetChoice still rejects non-canonical and out-of-range answers", (
   assert.throws(() => parseTargetChoice("1.5", ["opencode", "kilo"]), /invalid selection/);
   // A third argument changes only what Enter means.
   assert.deepStrictEqual(parseTargetChoice("", ["opencode", "kilo"], ["kilo"]), ["kilo"]);
-  assert.deepStrictEqual(parseTargetChoice("all", ["opencode", "kilo"], ["kilo"]), ["opencode", "kilo"]);
+  assert.deepStrictEqual(parseTargetChoice("all", ["opencode", "kilo"], ["kilo"]), [
+    "opencode",
+    "kilo",
+  ]);
 });
 
 // --- fail closed on unrecognized arguments ---
@@ -145,28 +161,52 @@ test("an unrecognized positional is rejected, naming the sibling command", () =>
       () => assertKnownArgs(command, ["status"]),
       (error) => {
         assert.match(error.message, /^oc-go-usage-display: unexpected argument "status"/);
-        assert.match(error.message, /oc-go-usage-display-init takes flags only|oc-go-usage-display-update takes flags only|oc-go-usage-display-remove takes flags only|oc-go-usage-display-status takes flags only|oc-go-usage-display-show takes flags only/);
+        assert.match(
+          error.message,
+          /oc-go-usage-display-init takes flags only|oc-go-usage-display-update takes flags only|oc-go-usage-display-remove takes flags only|oc-go-usage-display-status takes flags only|oc-go-usage-display-show takes flags only/,
+        );
         return true;
       },
       `${command} must reject a positional`,
     );
   }
-  assert.throws(() => assertKnownArgs("init", ["status"]), /run "oc-go-usage-display-status" instead/);
-  assert.throws(() => assertKnownArgs("init", ["--help-me"]), /run "oc-go-usage-display-help-me" instead|unexpected argument "--help-me"/);
+  assert.throws(
+    () => assertKnownArgs("init", ["status"]),
+    /run "oc-go-usage-display-status" instead/,
+  );
+  assert.throws(
+    () => assertKnownArgs("init", ["--help-me"]),
+    /run "oc-go-usage-display-help-me" instead|unexpected argument "--help-me"/,
+  );
   assert.throws(() => assertKnownArgs("init", ["bogus"]), /unexpected argument "bogus"/);
   assert.throws(() => assertKnownArgs("init", ["--", "status"]), /unexpected argument "--"/);
 });
 
 test("an unknown flag is rejected and lists the accepted flags", () => {
-  assert.throws(() => assertKnownArgs("init", ["--targt", "kilo"]), /unexpected argument "--targt"/);
-  assert.throws(() => assertKnownArgs("init", ["--targt", "kilo"]), /--target <opencode\|opencode-v2\|kilo\|all>/);
+  assert.throws(
+    () => assertKnownArgs("init", ["--targt", "kilo"]),
+    /unexpected argument "--targt"/,
+  );
+  assert.throws(
+    () => assertKnownArgs("init", ["--targt", "kilo"]),
+    /--target <opencode\|opencode-v2\|kilo\|all>/,
+  );
   assert.throws(() => assertKnownArgs("init", ["--copy=yes"]), /--copy takes no value/);
-  assert.throws(() => assertKnownArgs("init", ["--target"]), /missing value for --target \(expected opencode\|opencode-v2\|kilo\|all\)/);
-  assert.throws(() => assertKnownArgs("init", ["--target", "--copy"]), /missing value for --target/);
+  assert.throws(
+    () => assertKnownArgs("init", ["--target"]),
+    /missing value for --target \(expected opencode\|opencode-v2\|kilo\|all\)/,
+  );
+  assert.throws(
+    () => assertKnownArgs("init", ["--target", "--copy"]),
+    /missing value for --target/,
+  );
 });
 
 test("the flags the install flows use are all accepted", () => {
-  assert.equal(assertKnownArgs("init", ["--repo", "/x", "--config-dir", "/y", "--kilo-config-dir", "/z"]).help, false);
+  assert.equal(
+    assertKnownArgs("init", ["--repo", "/x", "--config-dir", "/y", "--kilo-config-dir", "/z"]).help,
+    false,
+  );
   assert.equal(assertKnownArgs("init", ["--target", "all", "--copy"]).help, false);
   assert.equal(assertKnownArgs("init", ["--target=kilo"]).help, false);
   assert.equal(assertKnownArgs("init", ["--sidebar=0", "--statusline=1", "--symlink"]).help, false);
@@ -176,8 +216,41 @@ test("the flags the install flows use are all accepted", () => {
   assert.equal(assertKnownArgs("show", ["--json", "--config-dir", "/y"]).help, false);
   assert.equal(assertKnownArgs("status", ["--repo", "/x"]).help, false);
   assert.equal(assertKnownArgs("remove", ["--target", "all"]).help, false);
-  assert.throws(() => assertKnownArgs("show", ["--target", "kilo"]), /unexpected argument "--target"/);
+  assert.throws(
+    () => assertKnownArgs("show", ["--target", "kilo"]),
+    /unexpected argument "--target"/,
+  );
   assert.throws(() => assertKnownArgs("remove", ["--json"]), /unexpected argument "--json"/);
+});
+
+test("empty values for value-taking flags are rejected in both forms", () => {
+  for (const command of ["init", "update", "remove", "show", "status"]) {
+    assert.throws(
+      () => assertKnownArgs(command, ["--config-dir="]),
+      /empty value for --config-dir/,
+      command,
+    );
+    assert.throws(
+      () => assertKnownArgs(command, ["--config-dir", ""]),
+      /empty value for --config-dir/,
+      command,
+    );
+  }
+  assert.throws(() => assertKnownArgs("init", ["--target="]), /empty value for --target/);
+  assert.throws(() => assertKnownArgs("init", ["--sidebar="]), /empty value for --sidebar/);
+  assert.throws(() => assertKnownArgs("init", ["--sidebar", ""]), /empty value for --sidebar/);
+  assert.throws(
+    () => assertKnownArgs("init", ["--kilo-config-dir="]),
+    /empty value for --kilo-config-dir/,
+  );
+  assert.throws(() => assertKnownArgs("init", ["--repo", "  "]), /empty value for --repo/);
+});
+
+test("remove and status accept and document opencode-v2 targets", () => {
+  assert.equal(assertKnownArgs("remove", ["--target", "opencode-v2"]).help, false);
+  assert.equal(assertKnownArgs("status", ["--target=opencode-v2"]).help, false);
+  assert.match(usageFor("remove"), /--target <opencode\|opencode-v2\|kilo\|all>/);
+  assert.match(usageFor("status"), /--target <opencode\|opencode-v2\|kilo\|all>/);
 });
 
 test("usage text is generated from the accepted-argument table", () => {
