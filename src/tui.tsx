@@ -152,17 +152,21 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     );
     return (
       <box flexDirection="row" gap={1} flexShrink={0}>
-        <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
-          {name()}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
+            {name()}
+          </text>
+        ))}
         <MeterBar
           theme={props.theme}
           percent={props.model.share}
           severity={meterSeverityForPercent(rounded())}
         />
-        <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
-          {formatPercentCell(rounded())}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
+            {formatPercentCell(rounded())}
+          </text>
+        ))}
       </box>
     );
   }
@@ -192,15 +196,19 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       ),
     );
 
+    function FooterLine(props: { theme: TuiTheme; line: string }) {
+      return reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none">
+          {props.line}
+        </text>
+      ));
+    }
+
     const body = () => (
       <box flexDirection="column" paddingTop={1} paddingLeft={2}>
         <For each={rows()}>{(model) => <WeightedModelRow theme={props.theme} model={model} />}</For>
         <For each={buildGoModelFooters(weights())}>
-          {(line) => (
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {line}
-            </text>
-          )}
+          {(line) => <FooterLine theme={props.theme} line={line} />}
         </For>
       </box>
     );
@@ -220,12 +228,16 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       if (weights().goModels === 0) {
         return (
           <box flexDirection="column">
-            <text fg={props.theme.current.text} wrapMode="none">
-              <b>{TOP_GO_MODELS_LABEL}</b>
-            </text>
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {MODELS_EMPTY_LABEL}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.text} wrapMode="none">
+                <b>{TOP_GO_MODELS_LABEL}</b>
+              </text>
+            ))}
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none">
+                {MODELS_EMPTY_LABEL}
+              </text>
+            ))}
           </box>
         );
       }
@@ -240,9 +252,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
             body={body}
           />
           <Show when={!isExpanded()}>
-            <text fg={props.theme.current.textMuted} wrapMode="none" paddingLeft={2}>
-              {reactiveChild(mix)}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none" paddingLeft={2}>
+                {mix()}
+              </text>
+            ))}
           </Show>
         </box>
       );
@@ -279,23 +293,38 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   // when the band mounted and never again -- which is why the fold toggle used to
   // persist its new value and repaint nothing. A function child is re-evaluated
   // (`insertExpression`), so this is the only place a live condition can live.
+  // Both gates are boolean memos, as `KiloStatuslineSlot` does it. Reading
+  // the conditions directly in the function child made every one of their
+  // sources a dependency of the child itself -- including the host's
+  // session store, which the provider resolver reads through
+  // `state.session.get(...)`. A session-list change (a new session inserted
+  // into the host's sorted store) then re-ran the child, handed back a
+  // brand-new panel element, and remounted the whole block: the expanded
+  // models section collapsed under the user's cursor. Behind a boolean
+  // memo the child depends only on the memo's RESULT, which Solid does not
+  // re-notify when the recomputed value is unchanged -- the panel is built
+  // once and rebuilt only when visibility actually flips.
   function OpencodeSidebarSlot(props: { ctx: TuiSlotContext; sessionId: string }) {
-    return reactiveChild(() => {
-      if (props.sessionId.length === 0) return null;
-      if (api.route.current.name !== "session") return null;
-      if (collapse.isSidebarCollapsed()) return null;
-      if (!isGoUsageProvider(resolveActiveProviderId(props.sessionId))) return null;
-      return <GoSidebarPanel theme={props.ctx.theme} sessionId={props.sessionId} />;
-    });
+    const visible = createMemo(
+      () =>
+        props.sessionId.length > 0 &&
+        api.route.current.name === "session" &&
+        !collapse.isSidebarCollapsed() &&
+        isGoUsageProvider(resolveActiveProviderId(props.sessionId)),
+    );
+    return reactiveChild(() =>
+      visible() ? <GoSidebarPanel theme={props.ctx.theme} sessionId={props.sessionId} /> : null,
+    );
   }
 
   function OpencodeStatuslineSlot(props: { sessionId: string }) {
-    return reactiveChild(() => {
-      if (props.sessionId.length === 0) return null;
-      if (collapse.isStatuslineCollapsed()) return null;
-      if (!isGoUsageProvider(resolveActiveProviderId(props.sessionId))) return null;
-      return <GoStatusline snapshot={usageStore.snapshot} />;
-    });
+    const visible = createMemo(
+      () =>
+        props.sessionId.length > 0 &&
+        !collapse.isStatuslineCollapsed() &&
+        isGoUsageProvider(resolveActiveProviderId(props.sessionId)),
+    );
+    return reactiveChild(() => (visible() ? <GoStatusline snapshot={usageStore.snapshot} /> : null));
   }
 
   if (surfaces.sidebar) {
