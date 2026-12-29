@@ -1,18 +1,17 @@
 // Integration tier: the built opencode v2 TUI bundle
-// (`dist/plugins/oc-go-usage-display.v2.tui.ts`) against a faithful stub `ctx`.
+// (`dist/plugins/oc-go-usage-display.v2.tui.ts`) against a faithful stub host.
 //
-// The stub models the host surfaces the bundle actually uses: `storage.memory`
-// as `[storeObject, setter]` (the store is an object, not a function),
-// `ctx.theme` as a mutable ResolvedTheme of Color-like objects, `ctx.data`
-// session messages + a `listen` event source, and `ctx.ui.slot` claims whose
-// `render(input)` is called the way the host calls it -- once per claim mount
-// with the slot input. The `@opentui/solid` jsx runtime is mocked to return
-// element descriptors instead of touching a renderer, so a render's props
-// (weights, theme, expanded, onToggle) are observable without a PTY: a claim
-// that renders nothing returns null, a claim that renders returns its
-// descriptor. Requires a prior `bun run build`; run via `bun test` (the
-// mock.module below is bun-only), like the rest of the integration tier
-// through scripts/run-test-files.mjs.
+// The stub models the host the way the v2 SDK describes it: `ui.slot`
+// registers a claim and the host calls its `render(input)` at registration
+// and again whenever that slot's input changes; the claim the host displays
+// is the latest non-disposed one, painted with whatever its last render
+// returned. `storage.memory` is `[storeObject, setter]` (the store is an
+// object, not a function) and `ctx.theme` is a mutable ResolvedTheme. The
+// `@opentui/solid` jsx runtime is mocked to return element descriptors
+// instead of touching a renderer, so a render's props (weights, theme,
+// expanded, onToggle) are observable without a PTY. Requires a prior
+// `bun run build`; run via `bun test` (the mock.module below is bun-only),
+// like the rest of the integration tier through scripts/run-test-files.mjs.
 
 import { mock } from "bun:test";
 import { test } from "node:test";
@@ -20,6 +19,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { RGBA } from "@opentui/core";
 
 mock.module("@opentui/solid/jsx-runtime", () => {
   const jsx = (type, props = {}) => ({ __element: true, type, props });
@@ -55,9 +55,6 @@ class FakeColor {
   toInts() {
     return this._ints;
   }
-  equals(other) {
-    return other instanceof FakeColor && other.hex === this.hex;
-  }
   toString() {
     return this.hex;
   }
@@ -69,10 +66,13 @@ const makeTheme = (baseHex = "#ffffff") => ({
   text: { base: colour(baseHex), muted: colour("#888888"), feedback: { error: { base: colour("#ff0000") } } },
   background: { base: colour("#000000"), raised: { base: colour("#111111") } },
 });
+const makeRgbaTheme = (baseHex = "#ffffff") => ({
+  text: { base: RGBA.fromHex(baseHex), muted: RGBA.fromHex("#888888"), feedback: { error: { base: RGBA.fromHex("#ff0000") } } },
+  background: { base: RGBA.fromHex("#000000"), raised: { base: RGBA.fromHex("#111111") } },
+});
 
 const v2Message = (id, modelID, providerID = "opencode-go", tokens = { input: 100, output: 10 }) => ({
   id,
-  sessionID: "ses_go",
   type: "assistant",
   model: { id: modelID, providerID },
   cost: 0.1,
@@ -90,20 +90,26 @@ async function waitFor(predicate, { timeoutMs = 5000 } = {}) {
   return predicate();
 }
 
-function freezeClock() {
-  const realNow = Date.now;
-  const fixed = Math.floor(realNow() / 30000) * 30000 + 1000;
-  Date.now = () => fixed;
-  return () => {
-    Date.now = realNow;
-  };
-}
-
 function makeStub({ messagesBySession = {}, storeSeed = {}, theme = makeTheme() } = {}) {
   const store = { ...storeSeed };
   const claims = [];
+  const inputs = { [SIDEBAR]: {}, [STATUSLINE]: {} };
+  const slotAttempts = { [SIDEBAR]: 0, [STATUSLINE]: 0 };
+  const throwNextSlot = new Set();
   let listener = null;
   let currentTheme = theme;
+  const sessions = {};
+
+  const latestActive = (append) => [...claims].reverse().find((claim) => claim.append === append && !claim.disposed);
+  const renderClaim = (claim, input) => {
+    try {
+      claim.displayed = claim.render(input);
+    } catch (error) {
+      claim.displayed = { __error: String(error?.message ?? error) };
+    }
+    return claim.displayed;
+  };
+
   const ctx = {
     storage: {
       memory: () => [store, (mutate) => mutate(store)],
@@ -130,62 +136,168 @@ function makeStub({ messagesBySession = {}, storeSeed = {}, theme = makeTheme() 
     },
     ui: {
       slot(claim) {
-        const record = { ...claim, disposed: false };
+        slotAttempts[claim.append] = (slotAttempts[claim.append] ?? 0) + 1;
+        if (throwNextSlot.has(claim.append)) {
+          throwNextSlot.delete(claim.append);
+          throw new Error("slot registration refused");
+        }
+        const record = { append: claim.append, render: claim.render, disposed: false, displayed: undefined };
         claims.push(record);
+        renderClaim(record, inputs[claim.append] ?? {});
         return () => {
           record.disposed = true;
         };
       },
     },
   };
-  const sessions = {};
+
   const claimsFor = (append) => claims.filter((claim) => claim.append === append);
-  const latest = (append) => claimsFor(append).at(-1);
+  const displayed = (append) => latestActive(append)?.displayed ?? null;
+  const setInput = (append, sessionID) => {
+    inputs[append] = sessionID ? { sessionID, mode: "normal", showDetails: true } : {};
+    const claim = latestActive(append);
+    if (claim) renderClaim(claim, inputs[append]);
+  };
+  const setSession = (sessionID) => {
+    setInput(SIDEBAR, sessionID);
+    setInput(STATUSLINE, sessionID);
+  };
   const fire = () => listener?.({});
-  const renderLatest = (append, input) => latest(append)?.render(input) ?? null;
-  return { ctx, store, claims, claimsFor, latest, fire, renderLatest, messagesBySession, sessions };
+  const failNextSlot = (append) => throwNextSlot.add(append);
+
+  return { ctx, store, claims, claimsFor, displayed, setInput, setSession, fire, failNextSlot, slotAttempts, messagesBySession, sessions };
 }
 
 async function startStub(options) {
   const stub = makeStub(options);
   const cleanup = plugin.setup(stub.ctx);
   assert.equal(typeof cleanup, "function", "v2 setup must return a cleanup");
-  const ready = await waitFor(() => stub.latest(SIDEBAR) !== undefined || stub.latest(STATUSLINE) !== undefined);
+  const ready = await waitFor(() => stub.claimsFor(SIDEBAR).length > 0 || stub.claimsFor(STATUSLINE).length > 0);
   assert.ok(ready, "the first paint must register a claim");
   return { ...stub, cleanup };
 }
 
 const GO_MESSAGES = () => [v2Message("m1", "mimo-v2.6-pro")];
 
-test("v2: no session in the slot input renders nothing, and opening a Go session brings the claim back", { timeout: 30000 }, async () => {
+test("v2: no session in the slot input renders nothing, and opening a Go session brings the claim back at once", { timeout: 30000 }, async () => {
   const stub = await startStub({ messagesBySession: { ses_go: GO_MESSAGES() } });
   try {
     stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    assert.equal(stub.renderLatest(SIDEBAR, {}), null, "sidebar renders nothing without a slot sessionID");
-    assert.equal(stub.renderLatest(STATUSLINE, {}), null, "statusline renders nothing at home");
+    assert.equal(stub.displayed(SIDEBAR), null, "sidebar renders nothing without a slot sessionID");
+    assert.equal(stub.displayed(STATUSLINE), null, "statusline renders nothing at home");
 
-    const sidebarClaims = stub.claimsFor(SIDEBAR).length;
-    assert.equal(
-      stub.renderLatest(SIDEBAR, { sessionID: "ses_go" }),
-      null,
-      "a claim painted for no session cannot render another session's precomputed panel",
-    );
-    assert.ok(
-      await waitFor(() => stub.claimsFor(SIDEBAR).length > sidebarClaims),
-      "seeing a new session must schedule a repaint that registers a fresh claim",
-    );
-    const element = stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    assert.ok(element?.__element, "the fresh claim renders the sidebar for its session");
-    assert.equal(element.props.weights.models.length, 1, "weights are computed from the v2 messages at paint time, not deferred to render");
+    stub.setSession("ses_go");
+    const element = stub.displayed(SIDEBAR);
+    assert.ok(element?.__element, "the existing claim renders the new session immediately on the input change");
+    assert.equal(element.props.weights.models.length, 1, "weights are computed from the v2 messages for that session");
     assert.equal(element.props.weights.models[0].modelID, "mimo-v2.6-pro");
+    assert.ok(stub.displayed(STATUSLINE)?.__element, "the statusline renders for the session too");
 
-    assert.equal(stub.renderLatest(SIDEBAR, {}), null, "leaving the session renders nothing again, remembered session notwithstanding");
-    assert.equal(stub.renderLatest(STATUSLINE, {}), null, "the statusline leaves the home screen with the session");
-    assert.ok(
-      stub.renderLatest(SIDEBAR, { sessionID: "ses_go" })?.__element,
-      "returning to the same session renders again",
+    stub.setSession(null);
+    assert.equal(stub.displayed(SIDEBAR), null, "leaving the session renders nothing again");
+    assert.equal(stub.displayed(STATUSLINE), null, "the statusline leaves the home screen with the session");
+
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element, "returning to the same session renders again");
+    assert.ok(stub.displayed(STATUSLINE)?.__element, "the statusline returns with the session");
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test("v2: different sessions per surface settle with a bounded claim count and each surface shows its own", { timeout: 30000 }, async () => {
+  const stub = await startStub({
+    messagesBySession: {
+      ses_a: [v2Message("m1", "alpha-model")],
+      ses_b: [v2Message("m2", "beta-model")],
+    },
+  });
+  try {
+    stub.sessions.ses_a = { model: { providerID: "opencode-go", id: "alpha-model" } };
+    stub.sessions.ses_b = { model: { providerID: "opencode-go", id: "beta-model" } };
+    stub.setInput(SIDEBAR, "ses_a");
+    stub.setInput(STATUSLINE, "ses_b");
+
+    assert.equal(stub.displayed(SIDEBAR)?.props?.weights?.models?.[0]?.modelID, "alpha-model", "the sidebar shows its own session");
+    assert.ok(stub.displayed(STATUSLINE)?.__element, "the statusline shows its own session");
+
+    stub.fire();
+    await sleep(900);
+    const settledSidebar = stub.claimsFor(SIDEBAR).length;
+    const settledStatusline = stub.claimsFor(STATUSLINE).length;
+    for (let index = 0; index < 6; index += 1) {
+      stub.fire();
+      await sleep(200);
+    }
+    assert.equal(stub.claimsFor(SIDEBAR).length, settledSidebar, "the sidebar must not keep remounting");
+    assert.equal(stub.claimsFor(STATUSLINE).length, settledStatusline, "the statusline must not keep remounting");
+    assert.equal(stub.displayed(SIDEBAR)?.props?.weights?.models?.[0]?.modelID, "alpha-model");
+    assert.ok(stub.displayed(STATUSLINE)?.__element);
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test("v2: switching A to B paints the new session immediately, even while events stream", { timeout: 30000 }, async () => {
+  const stub = await startStub({
+    messagesBySession: {
+      ses_a: [v2Message("m1", "alpha-model")],
+      ses_b: [v2Message("m2", "beta-model")],
+    },
+  });
+  const streaming = setInterval(() => stub.fire(), 50);
+  try {
+    stub.sessions.ses_a = { model: { providerID: "opencode-go", id: "alpha-model" } };
+    stub.sessions.ses_b = { model: { providerID: "opencode-go", id: "beta-model" } };
+    stub.setSession("ses_a");
+    assert.equal(stub.displayed(SIDEBAR)?.props?.weights?.models?.[0]?.modelID, "alpha-model");
+    const claimsBefore = stub.claims.length;
+
+    const started = performance.now();
+    stub.setSession("ses_b");
+    const elapsed = performance.now() - started;
+    assert.equal(
+      stub.displayed(SIDEBAR)?.props?.weights?.models?.[0]?.modelID,
+      "beta-model",
+      "the sidebar shows B as soon as its input changes, not after a debounce",
     );
-    assert.ok(stub.renderLatest(STATUSLINE, { sessionID: "ses_go" })?.__element, "the statusline returns with the session");
+    assert.ok(stub.displayed(STATUSLINE)?.__element, "the statusline shows B immediately too");
+    assert.ok(elapsed < 150, `the A->B paint took ${Math.round(elapsed)}ms`);
+    assert.equal(stub.claims.length, claimsBefore, "serving the new session needs no remount");
+  } finally {
+    clearInterval(streaming);
+    stub.cleanup();
+  }
+});
+
+test("v2: a slot() failure resets the key and the next scheduled paint retries", { timeout: 30000 }, async () => {
+  const messages = GO_MESSAGES();
+  const stub = await startStub({ messagesBySession: { ses_go: messages } });
+  try {
+    stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element);
+
+    stub.failNextSlot(SIDEBAR);
+    messages.push(v2Message("m2", "qwen3-max"));
+    stub.fire();
+    assert.ok(
+      await waitFor(() => stub.slotAttempts[SIDEBAR] > 1 && stub.displayed(SIDEBAR) === null),
+      "the failed registration leaves nothing displayed",
+    );
+    const attemptsAfterFailure = stub.slotAttempts[SIDEBAR];
+    await sleep(900);
+    assert.equal(stub.slotAttempts[SIDEBAR], attemptsAfterFailure, "a failure must not retry in a tight loop");
+
+    stub.fire();
+    assert.ok(
+      await waitFor(() => stub.displayed(SIDEBAR)?.__element === true),
+      "the next scheduled paint retries and succeeds",
+    );
+    assert.deepStrictEqual(
+      stub.displayed(SIDEBAR).props.weights.models.map((model) => model.modelID),
+      ["mimo-v2.6-pro", "qwen3-max"],
+    );
   } finally {
     stub.cleanup();
   }
@@ -196,25 +308,22 @@ test("v2: a message change repaints while the models section is expanded", { tim
   const stub = await startStub({ messagesBySession: { ses_go: messages } });
   try {
     stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    await waitFor(() => stub.renderLatest(SIDEBAR, { sessionID: "ses_go" })?.__element === true);
-    const expandedElement = stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
+    stub.setSession("ses_go");
+    const expandedElement = stub.displayed(SIDEBAR);
     assert.equal(expandedElement?.props?.expanded, false);
     expandedElement.props.onToggle();
-    const toggled = stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    assert.equal(toggled?.props?.expanded, true, "the toggle expanded the section");
+    assert.equal(stub.displayed(SIDEBAR)?.props?.expanded, true, "the toggle expanded the section");
 
     const claimsBefore = stub.claimsFor(SIDEBAR).length;
     messages.push(v2Message("m2", "qwen3-max", "opencode-go", { input: 500, output: 10 }));
     stub.fire();
     assert.ok(
       await waitFor(() => stub.claimsFor(SIDEBAR).length > claimsBefore),
-      "a new assistant message must repaint the expanded sidebar within the same tick bucket",
+      "a new assistant message must repaint the expanded sidebar at once",
     );
-    const after = stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    assert.equal(after?.props?.expanded, true, "the repaint keeps the section expanded");
+    assert.equal(stub.displayed(SIDEBAR)?.props?.expanded, true, "the repaint keeps the section expanded");
     assert.deepStrictEqual(
-      after.props.weights.models.map((model) => model.modelID),
+      stub.displayed(SIDEBAR).props.weights.models.map((model) => model.modelID),
       ["qwen3-max", "mimo-v2.6-pro"],
       "the repainted claim carries the new weights",
     );
@@ -223,53 +332,75 @@ test("v2: a message change repaints while the models section is expanded", { tim
   }
 });
 
-test("v2: a message change repaints the collapsed sidebar in the same tick bucket", { timeout: 30000 }, async () => {
-  const restoreClock = freezeClock();
+test("v2: a message change repaints the collapsed sidebar without waiting for a tick", { timeout: 30000 }, async () => {
   const messages = GO_MESSAGES();
   const stub = await startStub({ messagesBySession: { ses_go: messages } });
   try {
     stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    await waitFor(() => stub.renderLatest(SIDEBAR, { sessionID: "ses_go" })?.__element === true);
-    stub.fire();
-    await sleep(900);
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element);
     const claimsBefore = stub.claimsFor(SIDEBAR).length;
     messages.push(v2Message("m2", "qwen3-max"));
     stub.fire();
     assert.ok(
       await waitFor(() => stub.claimsFor(SIDEBAR).length > claimsBefore),
-      "the weights digest must change the repaint key when a message lands",
+      "the visible model output must change the repaint key when a message lands",
     );
   } finally {
-    restoreClock();
+    stub.cleanup();
+  }
+});
+
+test("v2: nothing remounts when the visible output does not change, and a visible change still does", { timeout: 30000 }, async () => {
+  const message = v2Message("m1", "mimo-v2.6-pro", "opencode-go", { input: 10000, output: 10 });
+  const stub = await startStub({ messagesBySession: { ses_go: [message] } });
+  try {
+    stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element);
+    stub.displayed(SIDEBAR).props.onToggle();
+    assert.equal(stub.displayed(SIDEBAR)?.props?.expanded, true, "expanded, so the footer lines are part of the visible output");
+    await sleep(900);
+    const claimsBefore = stub.claims.length;
+
+    for (let index = 0; index < 3; index += 1) {
+      stub.fire();
+      await sleep(500);
+    }
+    assert.equal(stub.claims.length, claimsBefore, "repeated paints with identical output must not remount");
+
+    message.tokens = { input: 10005, output: 10 };
+    stub.fire();
+    await sleep(900);
+    assert.equal(stub.claims.length, claimsBefore, "exact token counts that format identically must not remount");
+
+    message.tokens = { input: 50000, output: 10 };
+    stub.fire();
+    assert.ok(
+      await waitFor(() => stub.claims.length > claimsBefore),
+      "a token count that changes the formatted footer must repaint",
+    );
+  } finally {
     stub.cleanup();
   }
 });
 
 test("v2: a provider switch in the same session repaints the statusline", { timeout: 30000 }, async () => {
-  const restoreClock = freezeClock();
   const messages = GO_MESSAGES();
   const stub = await startStub({ messagesBySession: { ses_go: messages } });
   try {
     stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    await waitFor(() => stub.renderLatest(STATUSLINE, { sessionID: "ses_go" })?.__element === true);
-    stub.fire();
-    await sleep(900);
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(STATUSLINE)?.__element);
     const claimsBefore = stub.claimsFor(STATUSLINE).length;
     messages.splice(0, messages.length, v2Message("m9", "other-model", "some-other-provider"));
     stub.fire();
     assert.ok(
       await waitFor(() => stub.claimsFor(STATUSLINE).length > claimsBefore),
-      "the provider must be part of the statusline repaint key",
+      "leaving the Go provider must change the statusline's visible output and repaint",
     );
-    assert.equal(
-      stub.renderLatest(STATUSLINE, { sessionID: "ses_go" }),
-      null,
-      "the statusline folds away once the session runs on a non-Go provider",
-    );
+    assert.equal(stub.displayed(STATUSLINE), null, "the statusline folds away once the session runs on a non-Go provider");
   } finally {
-    restoreClock();
     stub.cleanup();
   }
 });
@@ -278,8 +409,8 @@ test("v2: a changed theme colour forces a repaint; freshly allocated equal colou
   const stub = await startStub({ messagesBySession: { ses_go: GO_MESSAGES() } });
   try {
     stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    await waitFor(() => stub.renderLatest(SIDEBAR, { sessionID: "ses_go" })?.__element === true);
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element);
     const claimsBefore = stub.claimsFor(SIDEBAR).length;
 
     stub.ctx.theme = makeTheme("#ffffff");
@@ -291,10 +422,55 @@ test("v2: a changed theme colour forces a repaint; freshly allocated equal colou
     stub.fire();
     assert.ok(
       await waitFor(() => stub.claimsFor(SIDEBAR).length > claimsBefore),
-      "a changed used colour must force a repaint",
+      "a changed used colour must repaint",
     );
-    const element = stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    assert.equal(element?.props?.theme?.current?.text?.hex, "#ff0000", "the repaint paints with the new theme");
+    assert.equal(stub.displayed(SIDEBAR)?.props?.theme?.current?.text?.hex, "#ff0000", "the repaint paints with the new theme");
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test("v2: real RGBA colours compare by value, and unknown colour shapes fall back to reference equality", { timeout: 30000 }, async () => {
+  const stub = await startStub({ messagesBySession: { ses_go: GO_MESSAGES() }, theme: makeRgbaTheme("#ffffff") });
+  try {
+    stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element);
+    const claimsBefore = stub.claimsFor(SIDEBAR).length;
+
+    stub.ctx.theme = makeRgbaTheme("#ffffff");
+    stub.fire();
+    await sleep(900);
+    assert.equal(stub.claimsFor(SIDEBAR).length, claimsBefore, "freshly allocated equal RGBA colours must not repaint");
+
+    stub.ctx.theme = makeRgbaTheme("#00ff00");
+    stub.fire();
+    assert.ok(
+      await waitFor(() => stub.claimsFor(SIDEBAR).length > claimsBefore),
+      "a different RGBA value must repaint",
+    );
+    assert.deepStrictEqual(
+      stub.displayed(SIDEBAR).props.theme.current.text.toInts(),
+      RGBA.fromHex("#00ff00").toInts(),
+      "the repaint carries the new RGBA colour",
+    );
+
+    const unknown = { weird: 1 };
+    stub.ctx.theme = {
+      text: { base: unknown, muted: unknown, feedback: { error: { base: unknown } } },
+      background: { base: unknown, raised: { base: unknown } },
+    };
+    stub.fire();
+    assert.ok(
+      await waitFor(() => stub.claimsFor(SIDEBAR).length > claimsBefore + 1),
+      "switching to an unknown-shape colour repaints once",
+    );
+    const settled = stub.claimsFor(SIDEBAR).length;
+    stub.fire();
+    await sleep(900);
+    stub.fire();
+    await sleep(900);
+    assert.equal(stub.claimsFor(SIDEBAR).length, settled, "the same unknown colour references must not repaint on every tick");
   } finally {
     stub.cleanup();
   }
@@ -305,8 +481,8 @@ test("v2: sparse events debounce, continuous events still repaint within the max
   const stub = await startStub({ messagesBySession: { ses_go: messages } });
   try {
     stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    await waitFor(() => stub.renderLatest(SIDEBAR, { sessionID: "ses_go" })?.__element === true);
+    stub.setSession("ses_go");
+    assert.ok(stub.displayed(SIDEBAR)?.__element);
 
     const sparseBefore = stub.claimsFor(SIDEBAR).length;
     messages.push(v2Message("m_sparse", "sparse-model"));
@@ -320,18 +496,18 @@ test("v2: sparse events debounce, continuous events still repaint within the max
 
     const burstBefore = stub.claimsFor(SIDEBAR).length;
     messages.push(v2Message("m_burst", "burst-model"));
-    const started = Date.now();
+    const started = performance.now();
     let repaintedAt = null;
-    while (Date.now() - started < 4000) {
+    while (performance.now() - started < 4000) {
       stub.fire();
       if (stub.claimsFor(SIDEBAR).length > burstBefore) {
-        repaintedAt = Date.now() - started;
+        repaintedAt = performance.now() - started;
         break;
       }
       await sleep(100);
     }
     assert.ok(repaintedAt !== null, "continuous events must not starve the repaint");
-    assert.ok(repaintedAt <= 2600, `the maximum wait must cap the debounce (repainted after ${repaintedAt}ms)`);
+    assert.ok(repaintedAt <= 2600, `the maximum wait must cap the debounce (repainted after ${Math.round(repaintedAt)}ms)`);
   } finally {
     stub.cleanup();
   }
@@ -373,17 +549,9 @@ test("v2: a stale persisted display choice cannot hide a surface, but a persiste
   });
   try {
     folded.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-    folded.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-    await sleep(700);
-    assert.equal(
-      folded.renderLatest(SIDEBAR, { sessionID: "ses_go" }),
-      null,
-      "the collapsed_sidebar fold must be read out of the store object",
-    );
-    assert.ok(
-      folded.renderLatest(STATUSLINE, { sessionID: "ses_go" })?.__element,
-      "folding the sidebar leaves the statusline up",
-    );
+    folded.setSession("ses_go");
+    assert.equal(folded.displayed(SIDEBAR), null, "the collapsed_sidebar fold must be read out of the store object");
+    assert.ok(folded.displayed(STATUSLINE)?.__element, "folding the sidebar leaves the statusline up");
   } finally {
     folded.cleanup();
   }
@@ -393,8 +561,8 @@ test("v2: dispose clears pending repaint timers", { timeout: 30000 }, async () =
   const messages = GO_MESSAGES();
   const stub = await startStub({ messagesBySession: { ses_go: messages } });
   stub.sessions.ses_go = { model: { providerID: "opencode-go", id: "mimo" } };
-  stub.renderLatest(SIDEBAR, { sessionID: "ses_go" });
-  await waitFor(() => stub.renderLatest(SIDEBAR, { sessionID: "ses_go" })?.__element === true);
+  stub.setSession("ses_go");
+  assert.ok(stub.displayed(SIDEBAR)?.__element);
   const claimsBefore = stub.claims.length;
   messages.push(v2Message("m_late", "late-model"));
   stub.fire();
