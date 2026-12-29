@@ -217,8 +217,10 @@ test("opencode-v2 TUI paints the sidebar again after the usage tick remounts it"
 
 test("opencode-v2 TUI shows real model usage for a session with completed turns", { skip: SKIP, timeout: 900000 }, async (t) => {
   const usageByModel = {
-    "alpha-heavy": { prompt_tokens: 1_420_000, completion_tokens: 88_000, total_tokens: 1_508_000 },
-    "beta-light": { prompt_tokens: 610_000, completion_tokens: 41_000, total_tokens: 651_000 },
+    // Well under v2's default 200k context: a larger turn makes the host compact
+    // the session before the second model gets to answer.
+    "alpha-heavy": { prompt_tokens: 14_200, completion_tokens: 880, total_tokens: 15_080 },
+    "beta-light": { prompt_tokens: 6_100, completion_tokens: 410, total_tokens: 6_510 },
   };
   const tmp = makeConfigDir();
   t.after(() => tmp.cleanup());
