@@ -246,6 +246,14 @@ on there. The panel comes back on its own when the band stops being ours:
 switching provider, folding the block, disabling the sidebar surface, or
 disposing the plugin all restore it when (and only when) we retired it.
 
+One migration exception: versions before the claim existed could retire the
+panel in integrated mode with no record of who did it. So on the first run
+after upgrading, an off panel with no record counts as ours — in integrated
+mode only (older versions re-enabled the panel in standalone, so there an
+off panel with no record is yours). If you had turned the panel off yourself
+under an older version in integrated mode, it comes back on once; turn it off
+again and it stays off, now recorded as your choice.
+
 Why a non-Go session defers rather than being replaced: the integrated panel is a
 **fork** of Kilo's, not an extension of it — Kilo's panel cannot be extended from
 a plugin (its band has no sub-slots, and the slot registry is not reachable), so
