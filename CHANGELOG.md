@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0](https://github.com/christophkroeppl/oc-go-usage-display/compare/v2.1.0...v2.2.0) (2026-12-29)
+
+
+### Features
+
+* **v2:** add opencode v2 server + TUI support ([4ef1e63](https://github.com/christophkroeppl/oc-go-usage-display/commit/4ef1e636f66022150f60112eea64e2f1102cac7d))
+
 ## [2.1.0](https://github.com/christophkroeppl/oc-go-usage-display/compare/v2.0.0...v2.1.0) (2026-10-02)
 
 
