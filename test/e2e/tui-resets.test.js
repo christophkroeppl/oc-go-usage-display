@@ -56,7 +56,7 @@ const rowCountdowns = (screen) =>
 const statuslineCountdown = (screen) => {
   const line = screen.split("\n").find((candidate) => /Go 5h \d+%/.test(candidate));
   if (line === undefined) return null;
-  return new RegExp(String.raw`·\s*resets in\s+(${COUNTDOWN})`).exec(line)?.[1] ?? null;
+  return new RegExp(String.raw`(?:·\s*)?resets in\s+(${COUNTDOWN})`).exec(line)?.[1] ?? null;
 };
 
 // The sidebar paints in passes, so settling on a HEADER lets the capture land

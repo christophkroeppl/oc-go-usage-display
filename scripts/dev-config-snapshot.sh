@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Snapshot/restore the 6 OpenCode config paths mutated by a dev install.
+# Snapshot/restore the OpenCode config paths mutated by a dev install.
 # save writes <backup-dir>/<timestamp>/{manifest,files/<rel>...} and prints
 # the absolute snapshot dir (only stdout line); restore replays present (copy
 # back with original type/mode) / absent (delete if created since).
 # Default backup root: ${TMPDIR:-/tmp}/oc-go-usage-display-backup.
 set -euo pipefail
-RELS=("opencode.jsonc" "tui.json" "plugins/oc-go-usage-display.ts" "plugins/oc-go-usage-display.tsx" "oc-go-usage-display.json" "oc-go-usage-display-cache.json")
+RELS=(
+  "opencode.jsonc" "tui.json" "cli.json"
+  "plugins/oc-go-usage-display.ts" "plugins/oc-go-usage-display.tsx"
+  "plugins/oc-go-usage-display-v1/oc-go-usage-display.ts" "plugins/oc-go-usage-display-v1/oc-go-usage-display.tsx"
+  "plugins/oc-go-usage-display/index.ts" "plugins/oc-go-usage-display/tui.ts"
+  "oc-go-usage-display.json" "oc-go-usage-display-cache.json"
+)
 MODE="${1:-}"; shift || true
 BACKUP_DIR=""; CONFIG_DIR_ARG=""
 usage() {
@@ -24,9 +30,7 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 log() { printf '[snapshot] %s\n' "$*" >&2; }
 
 abspath() {
-  if command -v realpath >/dev/null 2>&1; then realpath -m "$1"
-  else case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac
-  fi
+  case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "${PWD:-$(pwd)}" "$1" ;; esac
 }
 take_arg() { [[ $# -ge 2 && "$2" != -* ]] || die "$1 requires a value"; }
 while [[ $# -gt 0 ]]; do
@@ -70,7 +74,7 @@ if [[ "$MODE" == "save" ]]; then
       continue
     fi
     mkdir -p "$SNAPSHOT/files/$(dirname "$rel")"
-    if [[ "$kind" == "link" ]]; then cp -P "$src" "$SNAPSHOT/files/$rel"
+    if [[ "$kind" == "link" ]]; then cp -a "$src" "$SNAPSHOT/files/$rel"
     else cp -p "$src" "$SNAPSHOT/files/$rel"; fi
     printf 'present\t%s\n' "$rel" >> "$SNAPSHOT/manifest"
     present=$((present + 1))
@@ -98,7 +102,7 @@ while IFS=$'\t' read -r state rel; do
     [[ -L "$payload" || -f "$payload" ]] || die "missing snapshot payload for $rel"
     replace_target "$target"
     if [[ -L "$payload" ]]; then
-      cp -P "$payload" "$target"; log "restored symlink $rel -> $(readlink "$target")"
+      cp -a "$payload" "$target"; log "restored symlink $rel -> $(readlink "$target")"
     else
       cp -p "$payload" "$target"; log "restored file $rel"
     fi
@@ -106,6 +110,7 @@ while IFS=$'\t' read -r state rel; do
   elif [[ "$state" == "absent" ]]; then
     if [[ -L "$target" || -f "$target" ]]; then
       rm -f "$target"
+      [[ "$rel" == plugins/*/* ]] && rmdir -- "$CONFIG_ABS/$(dirname "$rel")" 2>/dev/null || true
       [[ "$rel" == plugins/* ]] && rmdir -- "$CONFIG_ABS/plugins" 2>/dev/null || true
       log "removed created path $rel"
       removed=$((removed + 1))

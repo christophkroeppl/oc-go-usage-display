@@ -117,7 +117,7 @@ test("install-cli kilo target installs only the kilo layout", () => {
   }
 });
 
-test("install-cli --target all installs both hosts, remove clears both", () => {
+test("install-cli --target all installs all hosts, remove clears all", () => {
   const tmp = makeConfigDir();
   try {
     const { root, configDir } = tmp;
@@ -131,20 +131,29 @@ test("install-cli --target all installs both hosts, remove clears both", () => {
     assert.equal(init.code, 0, init.stderr);
 
     for (const file of [
-      path.join(configDir, "plugins", "oc-go-usage-display.ts"),
-      path.join(configDir, "plugins", "oc-go-usage-display.tsx"),
+      path.join(configDir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.ts"),
+      path.join(configDir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.tsx"),
+      path.join(configDir, "plugins", "oc-go-usage-display", "index.ts"),
+      path.join(configDir, "plugins", "oc-go-usage-display", "tui.ts"),
       path.join(kiloConfigDir, "plugins", "oc-go-usage-display.kilo.ts"),
       path.join(kiloConfigDir, "plugins", "oc-go-usage-display.kilo.tsx"),
     ]) {
       assert.equal(fs.existsSync(file), true, `missing ${file}`);
     }
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(configDir, "opencode.jsonc"), "utf8")).plugins,
+      [path.join(configDir, "plugins", "oc-go-usage-display")],
+    );
 
     const remove = runCli("oc-go-usage-display-remove.js", ["--target", "all"], root, {
       KILO_CONFIG_DIR: kiloConfigDir,
     });
     assert.equal(remove.code, 0, remove.stderr);
     assert.equal(fs.existsSync(path.join(kiloConfigDir, "plugins", "oc-go-usage-display.kilo.ts")), false);
-    assert.equal(fs.existsSync(path.join(configDir, "plugins", "oc-go-usage-display.ts")), false);
+    assert.equal(fs.existsSync(path.join(configDir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.ts")), false);
+    assert.equal(fs.existsSync(path.join(configDir, "plugins", "oc-go-usage-display", "index.ts")), false);
+    assert.equal(fs.existsSync(path.join(configDir, "plugins", "oc-go-usage-display", "tui.ts")), false);
+    assert.equal(fs.existsSync(path.join(configDir, "plugins", "oc-go-usage-display")), false);
   } finally {
     tmp.cleanup();
   }
@@ -155,8 +164,8 @@ for (const mode of ["copy", "symlink"]) {
     const tmp = makeConfigDir();
     try {
       const { root, configDir } = tmp;
-      const installedServer = path.join(configDir, "plugins", "oc-go-usage-display.ts");
-      const installedTui = path.join(configDir, "plugins", "oc-go-usage-display.tsx");
+      const installedServer = path.join(configDir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.ts");
+      const installedTui = path.join(configDir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.tsx");
 
       const init = runCli(
         "oc-go-usage-display-init.js",
@@ -332,8 +341,10 @@ test("install-cli non-TTY runs install every host, never prompts, and cannot han
     assert.equal(result.code, 0, result.stderr);
     assert.ok(!result.stdout.includes("which host(s)?"), `must not prompt without a TTY: ${result.stdout}`);
     for (const file of [
-      path.join(tmp.root, "config", "plugins", "oc-go-usage-display.ts"),
-      path.join(tmp.root, "config", "plugins", "oc-go-usage-display.tsx"),
+      path.join(tmp.root, "config", "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.ts"),
+      path.join(tmp.root, "config", "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.tsx"),
+      path.join(tmp.root, "config", "plugins", "oc-go-usage-display", "index.ts"),
+      path.join(tmp.root, "config", "plugins", "oc-go-usage-display", "tui.ts"),
       path.join(tmp.root, "xdg-config", "kilo", "plugins", "oc-go-usage-display.kilo.ts"),
       path.join(tmp.root, "xdg-config", "kilo", "plugins", "oc-go-usage-display.kilo.tsx"),
     ]) {
@@ -364,6 +375,7 @@ test("install-cli a TTY user is asked, and Enter installs only the on-PATH host"
     assert.equal(result.code, 0, result.stderr);
     assert.match(plain(result.stdout), /1\) opencode/);
     assert.match(plain(result.stdout), /2\) kilo {2}\(binary not on PATH\)/);
+    assert.match(plain(result.stdout), /3\) opencode-v2\s+\(binary not on PATH\)/);
     assert.match(plain(result.stdout), /Install for \[1\]/);
     // Enter is the default: the on-PATH host only. Kilo was offered, never
     // preselected, so nothing of kilo's was written.

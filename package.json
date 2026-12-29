@@ -51,7 +51,8 @@
     "opencode-go",
     "kilocode",
     "plugin",
-    "usage"
+    "usage",
+    "opencode-plugin"
   ],
   "license": "MIT",
   "engines": {
@@ -65,7 +66,9 @@
     "verify:peers": "node scripts/check-peer-ranges.mjs",
     "verify:tarball-install": "node scripts/verify-tarball-install.mjs",
     "verify:tarball": "node scripts/verify-tarball.mjs",
-    "check": "tsc --noEmit -p tsconfig.json",
+    "check": "bun check && oxlint",
+    "format": "oxfmt --write",
+    "format:check": "oxfmt --check",
     "prepublishOnly": "bun run build",
     "test": "bun run build && bun run test:unit",
     "test:unit": "bun run check-unit-purity && bun test test/unit/*.test.js",
@@ -75,7 +78,7 @@
     "test:docker": "docker compose run --rm --build test"
   },
   "peerDependencies": {
-    "@opencode-ai/plugin": "^1.19.0",
+    "@opencode-ai/plugin": "^1.19.3",
     "@kilocode/plugin": "^7.8.12",
     "@opentui/solid": "^0.5.11",
     "@opentui/keymap": "^0.5.11",
@@ -96,12 +99,16 @@
     }
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.19.0",
-    "@kilocode/plugin": "^7.8.12",
-    "@opentui/solid": "0.5.11",
+    "@kilocode/plugin": "^7.11.3",
+    "@opencode-ai/plugin": "^1.19.6",
+    "@opencode/plugin": "^2.6.7",
     "@opentui/keymap": "0.5.11",
-    "@types/node": "^22.20.5",
+    "@opentui/solid": "0.5.11",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^22.20.8",
     "esbuild": "^0.28.2",
+    "oxfmt": "^0.73.0",
+    "oxlint": "^1.100.0",
     "solid-js": "1.9.15",
     "typescript": "^6.0.3"
   }
