@@ -73,8 +73,10 @@ dir it shares with opencode v1:
 ```
 
 v2 discovers `<config>/plugins/` on its own, but a headless `serve` only loads
-what it is told, so the installer also names the package directory in
-`opencode.jsonc` `plugins`. The path is absolute, like Kilo's, because v2
+what it is told, so the installer also names the package directory in the
+existing server config's `plugins` (`opencode.jsonc`, or `opencode.json` when
+that is the only one present; a fresh install creates `opencode.jsonc`). The
+path is absolute, like Kilo's, because v2
 resolves a relative spec as a package name rather than against its config dir.
 Both halves live in one directory because v2 resolves `server`/`tui` entrypoints
 from a package directory; a flat `.tsx` in `plugins/` is ignored silently, and a
@@ -117,7 +119,8 @@ After `bun add` the names below are on PATH; from a checkout use
 | `oc-go-usage-display-update` | re-install + `git pull --ff-only` when a remote exists |
 
 Flags: `--config-dir <path>` (opencode and opencode-v2; default
-`$OPENCODE_CONFIG_DIR` or `~/.config/opencode`), `--kilo-config-dir <path>`
+`$OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`),
+`--kilo-config-dir <path>`
 (default `$KILO_CONFIG_DIR` or `~/.config/kilo`), `--target`, `--repo <path>`,
 `--copy`/`--symlink`, `--sidebar=0/1`, `--statusline=0/1` (opencode v1 only;
 v2's discovered package takes no options), `--json` (show), `--help` (every
@@ -127,8 +130,10 @@ command; lists exactly what it accepts).
 
 Three axes, all defaulting to on/integrated. Each is a command in the palette,
 persisted per surface, and it applies to whichever sidebar mode is active. The
-palette layer is opencode v1 and Kilo; the v2 entry has no commands yet, so its
-two surfaces stay on (the shared collapse state is still read).
+palette layer is opencode v1 and Kilo; the v2 entry has no commands, so its
+surfaces are steered by the env vars below (a persisted `display` choice is
+ignored there, since no v2 command could undo it; the shared collapse state
+is still read).
 
 The two on/off axes label themselves with the effect they will have, so the entry
 always says which way it goes: `Go usage: hide statusline` becomes
@@ -237,6 +242,22 @@ that panel comes straight back whenever we stop filling the space:
 So a session on another provider never loses its token readout, and folding the
 block away hands the band over rather than leaving a hole. It follows the model
 live: pick a different provider and the sidebar follows, with no restart.
+
+One registry we record ourselves: we only switch Kilo's panel back on when we
+were the ones who switched it off (`host_usage_panel_retired` in the plugin's
+kv store). If you turned Kilo's `Token Usage` panel off yourself — in Kilo's
+own plugin settings — we leave it off, in every mode, unless you turn it back
+on there. The panel comes back on its own when the band stops being ours:
+switching provider, folding the block, disabling the sidebar surface, or
+disposing the plugin all restore it when (and only when) we retired it.
+
+One migration exception: versions before the claim existed could retire the
+panel in integrated mode with no record of who did it. So on the first run
+after upgrading, an off panel with no record counts as ours — in integrated
+mode only (older versions re-enabled the panel in standalone, so there an
+off panel with no record is yours). If you had turned the panel off yourself
+under an older version in integrated mode, it comes back on once; turn it off
+again and it stays off, now recorded as your choice.
 
 Why a non-Go session defers rather than being replaced: the integrated panel is a
 **fork** of Kilo's, not an extension of it — Kilo's panel cannot be extended from
@@ -353,7 +374,7 @@ hermetic and needs no secret at all.
 | Workflow | Trigger | Jobs |
 | -------- | ------- | ---- |
 | `test.yml` | push, PR, weekly (Mon 06:00 UTC) | `unit` always; `container-e2e` (Docker gate) only on `main` pushes, the schedule, and non-draft PRs |
-| `bump-deps.yml` | weekly (Mon 12:30 UTC), manual | `bun update` within the declared ranges, the Dockerfile host pins moved with the SDKs, the Docker gate on the bumped tree, then the commit — nothing is committed unless the gate is green |
+| `bump-deps.yml` | weekly (Mon 12:30 UTC), every `develop` push, manual | `bun update` within the declared ranges, the Dockerfile host pins moved with the SDKs, the Docker gate on the bumped tree, then the commit — nothing is committed unless the gate is green |
 | `dev-build.yml` | push to `develop` | `dev-tgz` artifact (90 days), used by `install-dev.sh` |
 | `publish.yml` | push to `main` | gate -> release-please Release PR -> OIDC provenance publish; the release carries the tarball, all six plugin bundles and `SHA256SUMS`, and the registry tarball is re-verified after publish |
 
@@ -399,3 +420,9 @@ Removes the plugin files (including v2's discovered package directory) and the
 server + `tui.json`/`plugins` entries from every installed host (`--target` or
 `--config-dir`/`--kilo-config-dir` narrows it). Secrets are never touched: env
 vars, `auth.json`, and `oc-go-usage-display.json` stay in place.
+
+On Kilo, uninstalling while integrated mode has retired the host's
+`Token Usage` panel leaves that panel off unless Kilo runs the plugin's
+dispose path first. If it stays off, re-enable it yourself in Kilo's plugin
+settings (`internal:kilo-sidebar-usage`) — or delete its `plugin_enabled`
+entry from `tui.json`.

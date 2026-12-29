@@ -2,12 +2,14 @@
 #
 # The v2 binary is copied from its release image. `COPY --from` cannot expand an
 # ARG, so the image is pinned through a named stage instead.
-ARG OPENCODE_V2_VERSION=2.6.7
+ARG OPENCODE_V2_VERSION=2.7.0
 FROM ghcr.io/anomalyco/opencode:${OPENCODE_V2_VERSION} AS opencode-v2
 
 FROM oven/bun:1.4.2-alpine
 
-RUN apk add --no-cache tmux bash
+# git drives the update-rebuild fixture; util-linux-misc ships `script`, the pty
+# the prompt tests need (without it they skip).
+RUN apk add --no-cache tmux bash git util-linux-misc
 
 ARG OPENCODE_VERSION=1.19.6
 ARG KILO_VERSION=7.11.3

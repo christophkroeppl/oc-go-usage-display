@@ -25,6 +25,7 @@ const REQUIRED = [
   // that cannot start.
   "package/bin/lib.js",
   "package/bin/cli-core.js",
+  "package/bin/jsonc.js",
 ];
 
 function fail(message) {

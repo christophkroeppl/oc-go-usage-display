@@ -330,16 +330,18 @@ export async function waitForUsageSurfaces(
   session,
   { statusline, sidebar, timeoutMs = 150000, intervalMs = 500, toggleGraceMs = 10000, maxToggleAttempts = 8 },
 ) {
-  const startedAt = Date.now();
-  const deadline = startedAt + timeoutMs;
+  const deadline = Date.now() + timeoutMs;
+  let drawnAt = null;
   const hostSidebar = /Context|Token Usage/;
   let toggleAttempts = 0;
   let screen = "";
   while (Date.now() < deadline) {
     screen = session.capture();
     if (statusline.test(screen) && sidebar.test(screen)) return screen;
+    if (drawnAt === null && screen.trim() !== "") drawnAt = Date.now();
     const sidebarVisible = hostSidebar.test(screen) || sidebar.test(screen);
-    if (!sidebarVisible && Date.now() - startedAt > toggleGraceMs && toggleAttempts < maxToggleAttempts) {
+    const graceOver = drawnAt !== null && Date.now() - drawnAt > toggleGraceMs;
+    if (!sidebarVisible && graceOver && toggleAttempts < maxToggleAttempts) {
       session.sendKeys("C-x", "b");
       toggleAttempts += 1;
       await sleep(2500);

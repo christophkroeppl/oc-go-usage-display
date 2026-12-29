@@ -1,11 +1,13 @@
-# Weekly dependency bump, committed only when the bumped tree passes the gate.
+# Dependency bump, committed only when the bumped tree passes the gate.
 #
 # The point is not a notification, it is a lockfile that matches the host SDKs
 # the suite actually runs. Dependabot/Renovate open a PR and stop; this bumps,
 # moves the container's host pins with it, runs the authoritative gate, and
-# pushes only if the gate is green. Runs on its own schedule (after the weekly
-# test run) rather than as a job in it, so a bump can never delay or interfere
-# with the gate on a human commit.
+# pushes only if the gate is green. It runs on a weekly schedule (after the
+# weekly test run), on every push to develop, and on manual dispatch. The
+# scheduled run is separate from the weekly test run so a bump can never delay
+# or interfere with the gate on a human commit, and the develop-push trigger
+# is deliberate: it keeps the lockfile and host pins current as develop moves.
 #
 # The pins move in lockstep, on purpose: `@opencode-ai/plugin` tracks the
 # `opencode-ai` CLI and `@kilocode/plugin` tracks `@kilocode/cli`

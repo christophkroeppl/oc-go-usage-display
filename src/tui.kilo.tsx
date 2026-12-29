@@ -144,7 +144,8 @@ import {
   GoStatusline,
   GoUsageBlock,
   LabeledValueRow,
-  applyHostPanelEnabled,
+  markHostPanelDisposed,
+  syncHostPanelOwnership,
   createCollapseState,
   createUsageStore,
   logUsageError,
@@ -157,7 +158,7 @@ import {
   EVENT_TTL_MS,
   POLL_INTERVAL_MS,
 } from "./tui-shared.js";
-import type { DisplayOptions } from "./tui-shared.js";
+import type { DisplayOptions, HostPanelOwnershipOptions } from "./tui-shared.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -173,6 +174,12 @@ const SESSION_TREE_WALK_LIMIT = 32;
 const HOST = "kilo" as const;
 const SLOT_ORDER = KILO_SLOT_ORDER;
 const KV_SIDEBAR_MODE_KEY = "sidebar_mode";
+
+// How often the integrated panel re-probes dollar visibility for the session
+// it is drawing. Kilo's own panel re-checks on roughly this cadence; the
+// answer changes with billing state, not with messages, so it is deliberately
+// far slower than the usage refetch.
+const COST_VISIBILITY_PROBE_INTERVAL_MS = 30_000;
 
 // ---------------------------------------------------------------------------
 // Settings: sidebar placement
@@ -204,15 +211,27 @@ function resolveSidebarMode(options: PluginOptions | undefined, api: TuiPluginAp
 // Integrated mode retires the host's token-usage panel instead of drawing beside
 // it, so that panel has to go -- and come back when we stop replacing it.
 // Standalone mode never touches it. The switch itself lives in
-// `./tui-shared.jsx` (`applyHostPanelEnabled`), which is where the e2e-free tests
+// `./tui-shared.jsx` (`syncHostPanelOwnership`), which is where the e2e-free tests
 // reach it: the band that decides ownership cannot be mounted without a renderer,
 // so a test could otherwise only exercise this by booting the host.
 //
 // The argument is the desired end state, not the mode, and it comes from
 // `hostUsagePanelEnabled` -- so every path into the switch agrees by construction,
-// and none of them can retire a panel they are not filling.
-function applyHostUsagePanel(api: TuiPluginApi, wantEnabled: boolean): Promise<boolean> {
-  return applyHostPanelEnabled(api, KILO_USAGE_PANEL_PLUGIN_ID, wantEnabled);
+// and none of them can retire a panel they are not filling. The wrapper also
+// owns the persisted "we retired it" claim, which is what stops the switch
+// from overriding a user who disabled the panel themselves -- and what lets
+// init/dispose put the panel back when this plugin is gone entirely. A panel
+// the user turned off themselves stays off: only a retirement we recorded
+// is restored. The one migration exception: an absent claim with the panel
+// off counts as an older version's retirement ONLY in integrated mode
+// (older versions re-enabled the panel in standalone, so off+absent there
+// was never ours) -- callers pass that reading as `absentFlagIsOurs`.
+function applyHostUsagePanel(
+  api: TuiPluginApi,
+  wantEnabled: boolean,
+  options?: HostPanelOwnershipOptions,
+): Promise<boolean> {
+  return syncHostPanelOwnership(api, KILO_USAGE_PANEL_PLUGIN_ID, wantEnabled, options);
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +255,43 @@ async function fetchSessionModelUsage(
     return parseSessionModelUsage(result.data);
   } catch {
     return null;
+  }
+}
+
+// One visibility probe's answer, per Kilo 7.11's
+// `client.session.visibility` (`GET /session/{sessionID}/visibility`,
+// `{ sessionID }` path param, same shape as `sessionModelUsage` above). The
+// SDK types the payload as `SessionDollarVisibility`:
+//   - `visible`      -> "show"
+//   - `restricted`   -> "hide"
+//   - `unavailable`  -> "hide"
+// Kilo itself shows cost only on an explicit `visible`, so when the endpoint
+// EXISTS a throw, an error result, or a malformed/unknown payload is
+// "failed" -- the caller hides cost for a session with no definitive answer
+// yet, and keeps the last known answer after one. "absent" (no such method
+// on this host at all) is the only show-without-a-probe case: older hosts
+// have no visibility concept, and Kilo drew cost unconditionally there.
+type CostVisibilityAnswer = "absent" | "show" | "hide" | "failed";
+
+async function probeSessionCostVisibility(
+  api: TuiPluginApi,
+  sessionId: string,
+): Promise<CostVisibilityAnswer> {
+  if (sessionId.length === 0) return "absent";
+  try {
+    const visibility = api.client.session?.visibility;
+    if (typeof visibility !== "function") return "absent";
+    const result: unknown = await visibility.call(api.client.session, { sessionID: sessionId });
+    if (result === null || typeof result !== "object") return "failed";
+    if ((result as { error?: unknown }).error != null) return "failed";
+    const data: unknown = (result as { data?: unknown }).data;
+    if (data === null || typeof data !== "object") return "failed";
+    const status = (data as { status?: unknown }).status;
+    if (status === "visible") return "show";
+    if (status === "restricted" || status === "unavailable") return "hide";
+    return "failed";
+  } catch {
+    return "failed";
   }
 }
 
@@ -279,6 +335,16 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   const surfaces = resolveSurfaceSelection(options as DisplayOptions | undefined, api, HOST);
   const usageStore = createUsageStore(api, HOST);
   const collapse = createCollapseState(api);
+
+  // Set synchronously as the first thing onDispose does. Kilo awaits
+  // onDispose while the band is still mounted, so without it a band effect
+  // firing during disposal could retire the panel again after the restore
+  // (the wrapper keeps its own disposed marking for the same reason; see
+  // `markHostPanelDisposed`).
+  let pluginDisposed = false;
+  // Deferred sidebar-off init restore (below), cleared on dispose so no
+  // timer outlives the plugin.
+  let initRestoreTimer: ReturnType<typeof setInterval> | null = null;
   // A signal, not a `let`: the host invokes a slot renderer exactly once per
   // mount, so a mode read inside the slot body would stay latched for the life of
   // the band and the toggle command would only take effect on the next start. Both
@@ -287,6 +353,46 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   // `KiloSidebarBand`. Nothing is bound at registration any more: both modes
   // register in the same free band, so switching needs no unregister.
   const [sidebarMode, setSidebarMode] = createSignal<SidebarMode>(resolveSidebarMode(options, api));
+
+  // With the sidebar surface off we never register the band, so the band's
+  // ownership effect can never run -- and an older session (or an older
+  // version of this plugin) may have left Kilo's panel retired with our
+  // claim on it. Restore it now, through the same wrapper the band uses:
+  // a panel the user turned off themselves stays off, and an absent claim
+  // counts as ours only in integrated mode (see `applyHostUsagePanel`).
+  // Fire-and-forget: the wrapper never rejects, and init must not block on
+  // the host's switch. Kilo's kv loads asynchronously and a `set` before
+  // ready is overwritten by that load, so the restore is deferred until
+  // kv reports ready; the poll is cleared as soon as it fires or on
+  // dispose, whichever comes first, so nothing leaks past either.
+  if (!surfaces.sidebar) {
+    const restoreAtInit = (): void => {
+      if (pluginDisposed) return;
+      void applyHostUsagePanel(api, true, {
+        absentFlagIsOurs: sidebarMode() === "integrated",
+      }).catch(() => {
+        // The wrapper already logs switch failures; this guards a regression.
+      });
+    };
+    try {
+      if (api.kv.ready === false) {
+        initRestoreTimer = setInterval(() => {
+          if (pluginDisposed || api.kv.ready !== false) {
+            if (initRestoreTimer !== null) {
+              clearInterval(initRestoreTimer);
+              initRestoreTimer = null;
+            }
+            if (!pluginDisposed) restoreAtInit();
+          }
+        }, 250);
+      } else {
+        restoreAtInit();
+      }
+    } catch {
+      // A kv surface that cannot even be read: the wrapper's own
+      // ready/unreadable gate would refuse the restore anyway.
+    }
+  }
 
   const [activeProviderId, setActiveProviderId] = createSignal<string | undefined>(undefined);
   try {
@@ -364,42 +470,53 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     goTotal: number;
     expandedModels: () => ReadonlySet<string>;
     onToggleModel: (key: string) => void;
+    showCost: () => boolean;
   }) {
     const isGo = props.group.providerID === GO_PROVIDER_ID;
     return (
       <box flexDirection="column" gap={1}>
-        <text fg={props.theme.current.text} wrapMode="none">
-          {props.group.providerName}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.text} wrapMode="none">
+            {props.group.providerName}
+          </text>
+        ))}
         <Show when={isGo && props.planRows.length > 0}>
           <GoPlanSection theme={props.theme} rows={props.planRows} />
         </Show>
         <Show when={shouldRenderModelsHeader(props.group.models)}>
           <box flexDirection="row" gap={1}>
             <box width={1} flexShrink={0} />
-            <text flexGrow={1} minWidth={0} fg={props.theme.current.textMuted} wrapMode="none">
-              Model
-            </text>
+            {reactiveChild(() => (
+              <text flexGrow={1} minWidth={0} fg={props.theme.current.textMuted} wrapMode="none">
+                Model
+              </text>
+            ))}
             <box
               width={KILO_STEPS_COLUMN_WIDTH}
               flexDirection="row"
               flexShrink={0}
               justifyContent="flex-end"
             >
-              <text fg={props.theme.current.textMuted} wrapMode="none">
-                Steps
-              </text>
+              {reactiveChild(() => (
+                <text fg={props.theme.current.textMuted} wrapMode="none">
+                  Steps
+                </text>
+              ))}
             </box>
-            <box
-              width={KILO_COST_COLUMN_WIDTH}
-              flexDirection="row"
-              flexShrink={0}
-              justifyContent="flex-end"
-            >
-              <text fg={props.theme.current.textMuted} wrapMode="none">
-                Cost
-              </text>
-            </box>
+            {reactiveChild(() =>
+              props.showCost() ? (
+                <box
+                  width={KILO_COST_COLUMN_WIDTH}
+                  flexDirection="row"
+                  flexShrink={0}
+                  justifyContent="flex-end"
+                >
+                  <text fg={props.theme.current.textMuted} wrapMode="none">
+                    Cost
+                  </text>
+                </box>
+              ) : null,
+            )}
           </box>
         </Show>
         <For each={props.group.models}>
@@ -413,6 +530,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
                 expanded={() => props.expandedModels().has(key)}
                 goShare={() => mockGoShare(HOST) ?? goSharePercent(usageTokenCount(model.tokens), props.goTotal)}
                 onToggle={() => props.onToggleModel(key)}
+                showCost={props.showCost}
               />
             );
           }}
@@ -428,6 +546,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     expanded: () => boolean;
     goShare: () => number;
     onToggle: () => void;
+    showCost: () => boolean;
   }) {
     const detail = createMemo(() =>
       props.expanded() ? (
@@ -441,18 +560,22 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     return (
       <box flexDirection="column" gap={1}>
         <box flexDirection="row" gap={1} flexShrink={0} onMouseDown={props.onToggle}>
-          <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
-            {reactiveChild(() => (props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH))}
-          </text>
-          <box flexGrow={1} minWidth={0} overflow="hidden">
-            <text fg={props.theme.current.text} wrapMode="none">
-              <b>
-                {modelDisplayName(
-                  readModelDisplayName(api, props.model.providerID, props.model.modelID),
-                  props.model.modelID,
-                )}
-              </b>
+          {reactiveChild(() => (
+            <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
+              {props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH}
             </text>
+          ))}
+          <box flexGrow={1} minWidth={0} overflow="hidden">
+            {reactiveChild(() => (
+              <text fg={props.theme.current.text} wrapMode="none">
+                <b>
+                  {modelDisplayName(
+                    readModelDisplayName(api, props.model.providerID, props.model.modelID),
+                    props.model.modelID,
+                  )}
+                </b>
+              </text>
+            ))}
           </box>
           <box
             width={KILO_STEPS_COLUMN_WIDTH}
@@ -460,20 +583,26 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
             flexShrink={0}
             justifyContent="flex-end"
           >
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {formatUsageCount(props.model.steps)}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none">
+                {formatUsageCount(props.model.steps)}
+              </text>
+            ))}
           </box>
-          <box
-            width={KILO_COST_COLUMN_WIDTH}
-            flexDirection="row"
-            flexShrink={0}
-            justifyContent="flex-end"
-          >
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {formatUsageCost(props.model.cost)}
-            </text>
-          </box>
+          {reactiveChild(() =>
+            props.showCost() ? (
+              <box
+                width={KILO_COST_COLUMN_WIDTH}
+                flexDirection="row"
+                flexShrink={0}
+                justifyContent="flex-end"
+              >
+                <text fg={props.theme.current.textMuted} wrapMode="none">
+                  {formatUsageCost(props.model.cost)}
+                </text>
+              </box>
+            ) : null,
+          )}
         </box>
         <Show when={props.isGo}>
           <box paddingLeft={2}>
@@ -489,6 +618,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     theme: TuiTheme;
     usage: () => SessionModelUsage | null;
     planRows: () => PlanRow[];
+    showCost: () => boolean;
   }) {
     const [isExpanded, setIsExpanded] = createSignal<boolean>(true);
     const [expandedModels, setExpandedModels] = createSignal<ReadonlySet<string>>(new Set());
@@ -528,9 +658,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       return (
         <box flexDirection="column" gap={1} paddingTop={1}>
           <Show when={models.length === 0}>
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {MODELS_EMPTY_LABEL}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none">
+                {MODELS_EMPTY_LABEL}
+              </text>
+            ))}
           </Show>
           <For each={groups}>
             {(group) => (
@@ -541,6 +673,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
                 goTotal={goTotal}
                 expandedModels={expandedModels}
                 onToggleModel={toggleModel}
+                showCost={props.showCost}
               />
             )}
           </For>
@@ -566,26 +699,93 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   function GoIntegratedPanel(props: { theme: TuiTheme; sessionId: string }) {
     const [usage, setUsage] = createSignal<SessionModelUsage | null>(null);
     const [loadFailed, setLoadFailed] = createSignal<boolean>(false);
+    // Dollar visibility. UNKNOWN MEANS HIDDEN: the signal starts (and resets
+    // on every session change) at hidden, and only a definitive probe answer
+    // -- or a host with no visibility endpoint at all -- shows cost. Kilo
+    // shows cost only on "visible"; a deferred or failed first probe must
+    // never flash dollars the host would not have drawn. See the probe
+    // effect below for the cadence.
+    const [costVisible, setCostVisible] = createSignal<boolean>(false);
     const [refetchToken, setRefetchToken] = createSignal<number>(0);
     const [isTokensExpanded, setIsTokensExpanded] = createSignal<boolean>(true);
+    // The session `usage` belongs to. A failed refetch keeps the last good
+    // result for the SAME session (one bad response must not blank totals
+    // that were on screen a moment ago), but a session change clears it:
+    // another session's numbers are never a stale stand-in. Late results
+    // from a superseded session are dropped by the cleanup flag below and
+    // by this guard together.
+    let usageSessionId: string | null = null;
+    let failureLogged = false;
 
     createEffect(() => {
       const sessionId = props.sessionId;
       refetchToken();
       if (sessionId.length === 0) return;
+      if (usageSessionId !== sessionId) {
+        usageSessionId = sessionId;
+        setUsage(null);
+        setLoadFailed(false);
+        failureLogged = false;
+      }
       let cancelled = false;
       void fetchSessionModelUsage(api, sessionId).then((result) => {
-        if (cancelled) return;
-        setUsage(result);
-        // Log the transition, not every event: a step-finish storm must not
-        // fill the host log with the same line.
-        if (result === null && !loadFailed()) {
+        if (cancelled || usageSessionId !== sessionId) return;
+        if (result !== null) {
+          setUsage(result);
+          setLoadFailed(false);
+          failureLogged = false;
+          return;
+        }
+        // Keep the last good result for this session. Only a session with
+        // nothing good yet is in the failed state the panel labels. Log the
+        // transition into a failure streak, not every event.
+        if (!failureLogged) {
+          failureLogged = true;
           void logUsageError(api, "Session model usage unavailable (request failed)");
         }
-        setLoadFailed(result === null);
+        if (usage() === null) setLoadFailed(true);
       });
       onCleanup(() => {
         cancelled = true;
+      });
+    });
+
+    // Visibility probing, on its own cadence: once per session change, then
+    // on a slow interval (Kilo re-checks about every 30s) -- NOT on every
+    // step-finish beside the usage refetch, which would hammer an endpoint
+    // whose answer changes on the scale of billing state, not messages. A
+    // failed later probe keeps the last known answer for the session; only
+    // a session with no definitive answer yet is hidden by a failure.
+    let visibilitySessionId: string | null = null;
+    let visibilityKnown = false;
+    createEffect(() => {
+      const sessionId = props.sessionId;
+      if (sessionId.length === 0) return;
+      if (visibilitySessionId !== sessionId) {
+        visibilitySessionId = sessionId;
+        visibilityKnown = false;
+        setCostVisible(false);
+      }
+      let cancelled = false;
+      const probe = (): void => {
+        void probeSessionCostVisibility(api, sessionId).then((answer) => {
+          if (cancelled || visibilitySessionId !== sessionId) return;
+          if (answer === "absent") {
+            visibilityKnown = true;
+            setCostVisible(true);
+          } else if (answer === "failed") {
+            if (!visibilityKnown) setCostVisible(false);
+          } else {
+            visibilityKnown = true;
+            setCostVisible(answer === "show");
+          }
+        });
+      };
+      probe();
+      const timer = setInterval(probe, COST_VISIBILITY_PROBE_INTERVAL_MS);
+      onCleanup(() => {
+        cancelled = true;
+        clearInterval(timer);
       });
     });
 
@@ -639,15 +839,19 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     const tokenBody = () => {
       const data = usage();
       if (data === null) {
-        return (
+        return reactiveChild(() => (
           <text fg={props.theme.current.textMuted} wrapMode="none">
             {loadFailed() ? INTEGRATED_UNAVAILABLE_LABEL : INTEGRATED_LOADING_LABEL}
           </text>
-        );
+        ));
       }
       return (
         <box flexDirection="column">
-          <For each={buildTokenUsageRows(data.totals)}>
+          <For
+            each={buildTokenUsageRows(data.totals).filter(
+              (row) => costVisible() || row.label !== "Cost",
+            )}
+          >
             {(row) => <LabeledValueRow theme={props.theme} row={row} />}
           </For>
         </box>
@@ -668,7 +872,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
           onToggle={() => setIsTokensExpanded((current) => !current)}
           body={tokenBody}
         />
-        <ModelsSection theme={props.theme} usage={usage} planRows={currentPlanRows} />
+        <ModelsSection theme={props.theme} usage={usage} planRows={currentPlanRows} showCost={costVisible} />
       </box>
     );
   }
@@ -713,10 +917,22 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     // panel that an init-time switch causes (internal plugins paint first).
     //
     // This IS a real effect rather than part of the child, so it re-runs on its
-    // own whenever `state()` changes -- which is what kept the host panel honest
-    // while the band below it failed to repaint.
+    // own whenever the decision changes -- which is what kept the host panel
+    // honest while the band below it failed to repaint. It depends on a
+    // BOOLEAN memo, not the fresh `state()` object: a new object on every
+    // message-store change would sync on every message, whereas an unchanged
+    // boolean does not re-notify the effect.
+    const wantHostPanelEnabled = createMemo(() => hostUsagePanelEnabled(state()));
     createEffect(() => {
-      void applyHostUsagePanel(api, hostUsagePanelEnabled(state()));
+      // Read synchronously here (not inside the async wrapper) so the effect
+      // subscribes to the flip: Kilo's kv loads asynchronously, and a sync
+      // attempted before ready refuses to switch or write the claim. The
+      // effect re-running once ready is what retries it.
+      void api.kv.ready;
+      if (pluginDisposed) return;
+      void applyHostUsagePanel(api, wantHostPanelEnabled(), {
+        absentFlagIsOurs: sidebarMode() === "integrated",
+      });
     });
 
     return reactiveChild(() => {
@@ -914,7 +1130,26 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   }
 
   try {
-    api.lifecycle.onDispose(() => {
+    api.lifecycle.onDispose(async () => {
+      // FIRST, synchronously: Kilo awaits this callback while the band is
+      // still mounted, so its ownership effect must not be able to retire
+      // the panel again after (or during) the restore. The local flag stops
+      // the effect here; the wrapper's marking stops every other sync
+      // caller, and makes the restore below the chain's last writer.
+      pluginDisposed = true;
+      try {
+        markHostPanelDisposed(api, KILO_USAGE_PANEL_PLUGIN_ID);
+      } catch {
+        // noop
+      }
+      if (initRestoreTimer !== null) {
+        try {
+          clearInterval(initRestoreTimer);
+        } catch {
+          // noop
+        }
+        initRestoreTimer = null;
+      }
       // Each teardown step is isolated: one throwing unsubscribe must not
       // prevent the rest (or leak into the host's dispose pass).
       if (pollTimer !== null) {
@@ -930,6 +1165,27 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
         } catch {
           // noop
         }
+      }
+      // Last, put Kilo's panel back if it is off because of us. Dispose is
+      // the one path the band's ownership effect cannot cover: after this
+      // runs there is no band left to notice, and a persisted deactivate
+      // would otherwise outlive the plugin (disable/uninstall, or turning
+      // the sidebar surface off in config and restarting). The wrapper
+      // serialises this behind any switch still in flight -- enqueued as
+      // the last writer after the disposed marking above -- never rejects,
+      // and only activates a panel our claim says we retired (or, in
+      // integrated mode, the absent-claim migration reading): a panel the
+      // user disabled themselves is left alone. Returning the promise lets
+      // a host that awaits dispose callbacks wait for the switch to land;
+      // one that does not still gets the synchronous enqueue.
+      try {
+        await applyHostUsagePanel(api, true, {
+          restore: true,
+          absentFlagIsOurs: sidebarMode() === "integrated",
+        });
+      } catch {
+        // The wrapper swallows and logs its own failures; dispose must not
+        // reject into the host's shutdown pass either way.
       }
     });
   } catch {

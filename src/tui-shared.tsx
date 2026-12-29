@@ -58,7 +58,7 @@
 
 import type { JSX } from "@opentui/solid/jsx-runtime";
 import type { TuiTheme } from "@opencode-ai/plugin/tui";
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, createEffect, createMemo, createSignal } from "solid-js";
 import {
   GO_SHARE_LABEL_WIDTH,
   PLAN_LABEL_WIDTH,
@@ -134,6 +134,11 @@ const KV_COLLAPSED_LEGACY_KEY = "collapsed";
 // `client.app.log` types `level` as a union still satisfies it.
 export type UsagePanelApi = {
   kv: {
+    // Kilo loads its kv store asynchronously: before `ready` flips, `get`
+    // returns the fallback and a `set` is overwritten by the load. Absent
+    // means the host has no such gate (ready), for hosts whose kv is ready
+    // from the start.
+    ready?: boolean;
     get<Value = unknown>(key: string, fallback?: Value): Value;
     set(key: string, value: unknown): void;
   };
@@ -672,6 +677,33 @@ export function currentHostPanelEnabled(api: HostPanelSwitchApi, pluginId: strin
   }
 }
 
+// Switch a host panel now, without reading its state first. Returns whether
+// the switch was accepted; every failure is logged through the host, never
+// thrown.
+async function switchHostPanel(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  wantEnabled: boolean,
+): Promise<boolean> {
+  try {
+    const applied = await (wantEnabled
+      ? api.plugins.activate(pluginId)
+      : api.plugins.deactivate(pluginId));
+    if (applied === true) return true;
+    await logUsageError(
+      api,
+      `Could not ${wantEnabled ? "enable" : "disable"} the host's ${pluginId} panel`,
+    );
+    return false;
+  } catch (error) {
+    await logUsageError(
+      api,
+      `Host ${pluginId} panel switch failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
 // Put a host panel into `wantEnabled`, which is the runtime form of the
 // `plugin_enabled` map in a `tui.json` and is what makes the switch survive a
 // restart. Returns whether the panel is now in the requested state.
@@ -692,15 +724,7 @@ export async function applyHostPanelEnabled(
   try {
     const current = currentHostPanelEnabled(api, pluginId);
     if (current === wantEnabled) return true;
-    const applied = await (wantEnabled
-      ? api.plugins.activate(pluginId)
-      : api.plugins.deactivate(pluginId));
-    if (applied === true) return true;
-    await logUsageError(
-      api,
-      `Could not ${wantEnabled ? "enable" : "disable"} the host's ${pluginId} panel`,
-    );
-    return false;
+    return await switchHostPanel(api, pluginId, wantEnabled);
   } catch (error) {
     await logUsageError(
       api,
@@ -708,6 +732,296 @@ export async function applyHostPanelEnabled(
     );
     return false;
   }
+}
+
+// `true` in `api.kv` while the host panel is off because WE switched it off.
+// This is what separates "we retired it, put it back when we stop filling the
+// band" from "the user turned it off themselves, leave it alone" -- without
+// it, an older version's deactivate (which persists in the host's
+// `plugin_enabled` map) outlived the plugin that made it.
+export const KV_HOST_PANEL_RETIRED_KEY = "host_usage_panel_retired";
+
+// The persisted claim, or `null` when no usable value is stored. `null` is
+// the migration state: versions before this key existed retired the panel
+// with no record. Whether an absent flag next to an off panel counts as our
+// doing is the CALLER's call (`absentFlagIsOurs` below): older versions
+// retired the panel only in integrated mode and actively re-enabled it in
+// standalone, so only the integrated reading may adopt the claim.
+function readHostPanelRetiredFlag(api: HostPanelSwitchApi): boolean | null {
+  try {
+    const value: unknown = api.kv.get(KV_HOST_PANEL_RETIRED_KEY, undefined);
+    return value === true || value === false ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeHostPanelRetiredFlag(api: HostPanelSwitchApi, retired: boolean): void {
+  try {
+    api.kv.set(KV_HOST_PANEL_RETIRED_KEY, retired);
+  } catch {
+    // Best-effort persistence: the next sync re-reads the panel state and
+    // repairs the flag from it (see the ordering notes below).
+  }
+}
+
+// Per-caller options for `syncHostPanelOwnership`.
+export type HostPanelOwnershipOptions = {
+  // The dispose restore: enqueued as the last writer even after
+  // `markHostPanelDisposed`. Every other caller returns early once disposed.
+  restore?: boolean;
+  // Migration reading for an absent claim (no usable flag stored): counts
+  // as OUR retirement only when the caller says so -- the Kilo entry passes
+  // this only in integrated mode, because older versions re-enabled the
+  // panel in standalone. Defaults to true for callers with no such axis.
+  absentFlagIsOurs?: boolean;
+  // How long one switch may run before the chain moves on without it.
+  // Exposed for tests; production callers leave the default.
+  timeoutMs?: number;
+};
+
+const HOST_PANEL_SWITCH_TIMEOUT_MS = 10_000;
+
+// Serialisation state per (api, plugin). Concurrent syncs are the norm, not
+// the exception -- every mounted band instance drives the same switch --
+// and the host's activate/deactivate are not race-safe against each other:
+// `activate` sets enabled synchronously, finishes loading later, and still
+// returns true when a concurrent deactivate disposed the panel mid-load. Two
+// unsynchronised syncs could therefore interleave into "panel off, flag
+// cleared" -- a state every later read mistakes for the user's own choice,
+// stranding the panel off for good. One chain per pair, coalesced to the
+// latest wanted value, each run reading state only after the previous
+// switch settled, removes the whole class.
+type HostPanelChain = {
+  running: boolean;
+  // Latest wanted end state, or null when the chain has settled.
+  want: boolean | null;
+  absentFlagIsOurs: boolean;
+  timeoutMs: number;
+  disposed: boolean;
+  lastEnabled: boolean | null;
+  waiters: Array<(enabled: boolean) => void>;
+};
+
+const hostPanelChains = new WeakMap<object, Map<string, HostPanelChain>>();
+
+function hostPanelChainFor(api: HostPanelSwitchApi, pluginId: string): HostPanelChain {
+  let byPlugin = hostPanelChains.get(api);
+  if (byPlugin === undefined) {
+    byPlugin = new Map();
+    hostPanelChains.set(api, byPlugin);
+  }
+  let chain = byPlugin.get(pluginId);
+  if (chain === undefined) {
+    chain = {
+      running: false,
+      want: null,
+      absentFlagIsOurs: true,
+      timeoutMs: HOST_PANEL_SWITCH_TIMEOUT_MS,
+      disposed: false,
+      lastEnabled: null,
+      waiters: [],
+    };
+    byPlugin.set(pluginId, chain);
+  }
+  return chain;
+}
+
+// Mark this (api, plugin) disposed, SYNCHRONOUSLY. The host awaits our
+// onDispose while the band is still mounted, so a band effect firing during
+// disposal could otherwise retire the panel again after the restore. After
+// marking, ordinary syncs return early; only the dispose restore
+// (`restore: true`) still enqueues, as the last writer in the chain.
+export function markHostPanelDisposed(api: HostPanelSwitchApi, pluginId: string): void {
+  hostPanelChainFor(api, pluginId).disposed = true;
+}
+
+function hostKvReady(api: HostPanelSwitchApi): boolean {
+  try {
+    return api.kv.ready !== false;
+  } catch {
+    return false;
+  }
+}
+
+// One switch, bounded: a switch that never settles must not block the chain
+// (and with it every later sync, dispose included) forever. The abandoned
+// switch may still land later; the next run re-reads the panel state before
+// deciding anything, so a late landing is absorbed rather than obeyed.
+async function switchHostPanelWithin(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  wantEnabled: boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    switchHostPanel(api, pluginId, wantEnabled).then((switched) => (switched ? "switched" : "failed")),
+    new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (outcome === "timeout") {
+    // Not awaited: a host that hangs on the switch may hang on the log too, and
+    // the timeout exists precisely so the chain keeps moving.
+    void logUsageError(
+      api,
+      `Host ${pluginId} panel switch timed out after ${timeoutMs}ms; continuing without it`,
+    );
+    return false;
+  }
+  return outcome === "switched";
+}
+
+// One serialised pass over the ownership rules. Reads panel state and the
+// claim fresh, because the previous pass (or the host itself) may have
+// moved both since the caller asked.
+async function runHostPanelSyncOnce(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  wantEnabled: boolean,
+  absentFlagIsOurs: boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  const current = currentHostPanelEnabled(api, pluginId);
+  if (current === null) return false;
+  // kv not ready reads as unreadable: a get would return the fallback and a
+  // set would be overwritten by the load, so neither the switch nor the
+  // claim may happen on a guess. Callers that must react when kv flips
+  // ready subscribe to `api.kv.ready` themselves (the Kilo band effect
+  // reads it; the sidebar-off init defers until it flips).
+  if (!hostKvReady(api)) return current;
+  const retired = readHostPanelRetiredFlag(api);
+
+  if (!wantEnabled) {
+    if (current) {
+      // Claim BEFORE the switch: a crash in between leaves flag=true +
+      // panel=on, which the next sync simply retires again.
+      writeHostPanelRetiredFlag(api, true);
+      const switched = await switchHostPanelWithin(api, pluginId, false, timeoutMs);
+      const after = currentHostPanelEnabled(api, pluginId);
+      return after ?? !switched;
+    }
+    // Already off. With no usable claim this is the migration case: adopt
+    // it as ours only under the caller's integrated reading; in any other
+    // mode the off state is the user's choice, recorded as `false`.
+    if (retired === null) writeHostPanelRetiredFlag(api, absentFlagIsOurs);
+    return false;
+  }
+
+  if (current) {
+    if (retired !== false) writeHostPanelRetiredFlag(api, false);
+    return true;
+  }
+  if (retired === false) return false;
+  if (retired === null && !absentFlagIsOurs) {
+    // Standalone-mode migration: an older version re-enabled the panel in
+    // standalone, so panel-off + no claim was never our doing there. Record
+    // the user's choice and leave the panel off.
+    writeHostPanelRetiredFlag(api, false);
+    return false;
+  }
+  const switched = await switchHostPanelWithin(api, pluginId, true, timeoutMs);
+  if (!switched) return currentHostPanelEnabled(api, pluginId) ?? false;
+  // The host can answer true for a panel a concurrent deactivate disposed
+  // while it loaded. Trust the registry, not the return value: clear our
+  // claim only when the panel is really enabled now.
+  const after = currentHostPanelEnabled(api, pluginId);
+  if (after !== true) return after ?? false;
+  writeHostPanelRetiredFlag(api, false);
+  return true;
+}
+
+async function drainHostPanelChain(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  chain: HostPanelChain,
+): Promise<void> {
+  try {
+    while (chain.want !== null) {
+      const want = chain.want;
+      let enabled: boolean;
+      try {
+        enabled = await runHostPanelSyncOnce(api, pluginId, want, chain.absentFlagIsOurs, chain.timeoutMs);
+      } catch (error) {
+        void logUsageError(
+          api,
+          `Host ${pluginId} panel ownership sync failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        enabled = currentHostPanelEnabled(api, pluginId) ?? false;
+      }
+      chain.lastEnabled = enabled;
+      if (chain.want === want) chain.want = null;
+      if (chain.want === null) {
+        const waiters = chain.waiters;
+        chain.waiters = [];
+        for (const resolve of waiters) resolve(enabled);
+      }
+    }
+  } finally {
+    chain.running = false;
+    if (chain.want !== null) {
+      chain.running = true;
+      void drainHostPanelChain(api, pluginId, chain);
+    }
+  }
+}
+
+// Drive the host panel to `wantEnabled` while owning the claim in
+// `KV_HOST_PANEL_RETIRED_KEY`. Returns whether the panel is now enabled --
+// for `wantEnabled: false` that is `false` exactly when it is off, including
+// when it was already off and we merely adopted the claim. The returned
+// promise settles when the chain has caught up with this call's request
+// (coalesced calls share the settle).
+//
+// Serialised per (api, plugin) -- see `HostPanelChain`. The rules inside
+// each pass, all pinned by the integration tier:
+//   - We claim the panel only on an on->off transition WE make: the flag is
+//     written BEFORE the deactivate, so a crash in between leaves
+//     flag=true + panel=on, which the next sync simply retires again.
+//   - Already off + wanting off: claim nothing unless the flag is absent
+//     (migration: adopt as ours only where the caller says older versions
+//     could have retired it unrecorded -- integrated mode). Flag=false
+//     there means the user disabled it themselves; flag=true means it is
+//     still our retirement. Either way nothing switches.
+//   - Wanting on + already on: clear the flag (including writing `false`
+//     for the absent migration case, where the panel being on proves no
+//     older version left it retired).
+//   - Wanting on + off + flag=false: the user chose that. Leave it off.
+//   - Wanting on + off + flag=true (or absent under the integrated
+//     migration reading): switch it back on, re-read the registry, and
+//     clear the flag only if the panel is really on -- a crash before the
+//     clear leaves flag=true + panel=on, which the next sync clears
+//     without touching the panel.
+//   - Panel state unreadable (`currentHostPanelEnabled` is null) or kv not
+//     ready: switch nothing and write no flag. Guessing here is how a panel
+//     gets claimed or restored on a host that never had it, or on a claim
+//     the kv load is about to overwrite.
+//   - After `markHostPanelDisposed`, ordinary syncs return the current
+//     state without enqueueing; the dispose restore (`restore: true`)
+//     enqueues as the last writer.
+export function syncHostPanelOwnership(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  wantEnabled: boolean,
+  options?: HostPanelOwnershipOptions,
+): Promise<boolean> {
+  const chain = hostPanelChainFor(api, pluginId);
+  if (chain.disposed && options?.restore !== true) {
+    return Promise.resolve(currentHostPanelEnabled(api, pluginId) ?? chain.lastEnabled ?? false);
+  }
+  chain.want = wantEnabled;
+  chain.absentFlagIsOurs = options?.absentFlagIsOurs ?? true;
+  chain.timeoutMs = options?.timeoutMs ?? HOST_PANEL_SWITCH_TIMEOUT_MS;
+  const settled = new Promise<boolean>((resolve) => {
+    chain.waiters.push(resolve);
+  });
+  if (!chain.running) {
+    chain.running = true;
+    void drainHostPanelChain(api, pluginId, chain);
+  }
+  return settled;
 }
 
 // Which provider is in use, read live on every render rather than latched at
@@ -772,15 +1086,24 @@ export function readModelDisplayName(
 // ---------------------------------------------------------------------------
 
 // A `space-between` label/value row, the grammar the hosts' own panels use.
+// The texts are function children reading `theme.current` inside the
+// accessor: a live theme switch re-runs them and repaints fresh colours,
+// where a plain prop read at mount would keep the old palette for the life
+// of the row. Only these stateless leaves are reactive this way -- never a
+// foldable section or a whole panel, whose state a remount would lose.
 export function LabeledValueRow(props: { theme: TuiTheme; row: UsageRow }) {
   return (
     <box flexDirection="row" justifyContent="space-between">
-      <text fg={props.theme.current.textMuted} wrapMode="none">
-        {props.row.label}
-      </text>
-      <text fg={props.theme.current.textMuted} wrapMode="none">
-        {props.row.value}
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none">
+          {props.row.label}
+        </text>
+      ))}
+      {reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none">
+          {props.row.value}
+        </text>
+      ))}
     </box>
   );
 }
@@ -822,22 +1145,26 @@ export function MeterBar(props: { theme: TuiTheme; percent: number; severity: Us
   const track = createMemo(() => 100 - fill());
   return (
     <box flexDirection="row" flexGrow={1} flexShrink={1} minWidth={MIN_METER_WIDTH}>
-      <Show when={fill() > 0}>
-        <box
-          flexGrow={fill()}
-          flexBasis={0}
-          flexShrink={0}
-          backgroundColor={meterColor(props.theme, props.severity)}
-        />
-      </Show>
-      <Show when={track() > 0}>
-        <box
-          flexGrow={track()}
-          flexBasis={0}
-          flexShrink={0}
-          backgroundColor={props.theme.current.backgroundElement}
-        />
-      </Show>
+      {reactiveChild(() =>
+        fill() > 0 ? (
+          <box
+            flexGrow={fill()}
+            flexBasis={0}
+            flexShrink={0}
+            backgroundColor={meterColor(props.theme, props.severity)}
+          />
+        ) : null,
+      )}
+      {reactiveChild(() =>
+        track() > 0 ? (
+          <box
+            flexGrow={track()}
+            flexBasis={0}
+            flexShrink={0}
+            backgroundColor={props.theme.current.backgroundElement}
+          />
+        ) : null,
+      )}
     </box>
   );
 }
@@ -866,22 +1193,26 @@ export function GoPlanRow(props: { theme: TuiTheme; row: PlanRow }) {
             the same column on every row, so the separation is a layout fact and
             not something the label's own length may decide. */}
         <box width={PLAN_LABEL_WIDTH} marginRight={1} flexShrink={0} flexDirection="row">
-          <text fg={props.theme.current.textMuted} wrapMode="none">
-            {props.row.label}
-          </text>
+          {reactiveChild(() => (
+            <text fg={props.theme.current.textMuted} wrapMode="none">
+              {props.row.label}
+            </text>
+          ))}
         </box>
         <MeterBar theme={props.theme} percent={props.row.percent} severity={props.row.severity} />
-        <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
-          {formatPercentCell(props.row.percent)}
-        </text>
-      </box>
-      <Show when={props.row.reset}>
-        {(reset) => (
-          <text fg={props.theme.current.textMuted} wrapMode="none">
-            resets in {reset()}
+        {reactiveChild(() => (
+          <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
+            {formatPercentCell(props.row.percent)}
           </text>
-        )}
-      </Show>
+        ))}
+      </box>
+      {reactiveChild(() =>
+        props.row.reset === null ? null : (
+          <text fg={props.theme.current.textMuted} wrapMode="none">
+            resets in {props.row.reset}
+          </text>
+        ),
+      )}
     </box>
   );
 }
@@ -889,9 +1220,11 @@ export function GoPlanRow(props: { theme: TuiTheme; row: PlanRow }) {
 export function GoPlanSection(props: { theme: TuiTheme; rows: PlanRow[] }) {
   return (
     <box flexDirection="column">
-      <text fg={props.theme.current.text} wrapMode="none">
-        <b>{GO_PLAN_HEADING}</b>
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text} wrapMode="none">
+          <b>{GO_PLAN_HEADING}</b>
+        </text>
+      ))}
       <box flexDirection="column" paddingLeft={1}>
         <For each={props.rows}>
           {(row) => <GoPlanRow theme={props.theme} row={row} />}
@@ -910,17 +1243,21 @@ export function SectionHeader(props: {
 }) {
   return (
     <box flexDirection="row" gap={1} flexShrink={0} onMouseDown={props.onToggle}>
-      <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
-        {reactiveChild(() => (props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH))}
-      </text>
-      <text fg={props.theme.current.text} wrapMode="none">
-        <b>
-          {reactiveChild(() => {
-            const count = props.count();
-            return count === null ? props.label : `${props.label} (${count})`;
-          })}
-        </b>
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
+          {props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH}
+        </text>
+      ))}
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text} wrapMode="none">
+          <b>
+            {(() => {
+              const count = props.count();
+              return count === null ? props.label : `${props.label} (${count})`;
+            })()}
+          </b>
+        </text>
+      ))}
     </box>
   );
 }
@@ -969,14 +1306,18 @@ export function GoShareRow(props: { theme: TuiTheme; percent: number }) {
   return (
     <box flexDirection="row">
       <box width={GO_SHARE_LABEL_WIDTH} marginRight={1} flexShrink={0} flexDirection="row">
-        <text fg={props.theme.current.textMuted} wrapMode="none">
-          {INTEGRATED_GO_SHARE_LABEL}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.textMuted} wrapMode="none">
+            {INTEGRATED_GO_SHARE_LABEL}
+          </text>
+        ))}
       </box>
       <MeterBar theme={props.theme} percent={rounded} severity={meterSeverityForPercent(rounded)} />
-      <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
-        {formatPercentCell(rounded)}
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
+          {formatPercentCell(rounded)}
+        </text>
+      ))}
     </box>
   );
 }
@@ -1016,21 +1357,21 @@ export function GoUsageBlock(props: {
   const body = createMemo(() => {
     const snapshot = props.snapshot();
     if (snapshot === null) {
-      return (
+      return reactiveChild(() => (
         <text fg={props.theme.current.textMuted} wrapMode="none">
           Go loading…
         </text>
-      );
+      ));
     }
     // Rejected keys (and other unavailable snapshots) must surface a row
     // instead of a bare header with zero rows. The statusline stays hidden for
     // unavailable (isSnapshotEmpty -> null).
     if (snapshot.source === "unavailable") {
-      return (
+      return reactiveChild(() => (
         <text fg={props.theme.current.textMuted} wrapMode="none">
           Go n/a ({snapshot.apiError ?? "unavailable"})
         </text>
-      );
+      ));
     }
     // The per-row `resets in` suffix is dropped here: `resetLine` already prints
     // the plan's countdown under the header, and printing one countdown twice in
@@ -1040,13 +1381,16 @@ export function GoUsageBlock(props: {
     const planRows = buildPlanRows(snapshot).map((row) => ({ ...row, reset: null }));
     return (
       <box flexDirection="column">
-        <Show when={props.resetLine === undefined ? null : props.resetLine()}>
-          {(reset) => (
+        {reactiveChild(() => {
+          if (props.resetLine === undefined) return null;
+          const reset = props.resetLine();
+          if (reset === null) return null;
+          return (
             <text fg={props.theme.current.textMuted} wrapMode="none">
-              {reset().label} resets in {reset().text}
+              {reset.label} resets in {reset.text}
             </text>
-          )}
-        </Show>
+          );
+        })}
         <For each={planRows}>{(row) => <GoPlanRow theme={props.theme} row={row} />}</For>
       </box>
     );
@@ -1054,22 +1398,26 @@ export function GoUsageBlock(props: {
 
   return (
     <box flexDirection="column">
-      <text fg={props.theme.current.text}>
-        <b>Go Usage</b>
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text}>
+          <b>Go Usage</b>
+        </text>
+      ))}
       {reactiveChild(body)}
     </box>
   );
 }
 
 // The compact statusline: one muted line next to the host's context readout.
+// A function child, not `<Show when={...}>`: this bundle is compiled by
+// esbuild's automatic JSX rather than Solid's compiler, so `when` is a plain
+// value evaluated once at mount and the line would never appear (or never
+// change, or never clear) after that. The accessor re-reads the snapshot on
+// every change instead.
 export function GoStatusline(props: { snapshot: () => UsageSnapshot | null }) {
-  return (
-    <Show when={props.snapshot()} fallback={null}>
-      {(snapshot) => {
-        if (isSnapshotEmpty(snapshot())) return null;
-        return <text>{formatStatusline(snapshot())}</text>;
-      }}
-    </Show>
-  );
+  return reactiveChild(() => {
+    const snapshot = props.snapshot();
+    if (snapshot === null || isSnapshotEmpty(snapshot)) return null;
+    return <text>{formatStatusline(snapshot)}</text>;
+  });
 }

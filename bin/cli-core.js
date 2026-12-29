@@ -36,7 +36,11 @@ export const COMMAND_ARGS = {
     switches: ["--copy", "--symlink", "--help", "-h"],
   },
   remove: {
-    values: { "--target": "opencode|kilo|all", "--config-dir": "path", "--kilo-config-dir": "path" },
+    values: {
+      "--target": "opencode|opencode-v2|kilo|all",
+      "--config-dir": "path",
+      "--kilo-config-dir": "path",
+    },
     switches: ["--help", "-h"],
   },
   show: {
@@ -44,7 +48,12 @@ export const COMMAND_ARGS = {
     switches: ["--json", "--help", "-h"],
   },
   status: {
-    values: { "--target": "opencode|kilo|all", "--config-dir": "path", "--kilo-config-dir": "path", "--repo": "path" },
+    values: {
+      "--target": "opencode|opencode-v2|kilo|all",
+      "--config-dir": "path",
+      "--kilo-config-dir": "path",
+      "--repo": "path",
+    },
     switches: ["--help", "-h"],
   },
   update: {
@@ -92,7 +101,8 @@ export function parseTargetList(value) {
   const targets = normalized.split(/[\s,]+/).filter((entry) => entry.length > 0);
   if (targets.length === 0) fail("--target requires opencode, opencode-v2, kilo, or all");
   for (const target of targets) {
-    if (target !== "opencode" && target !== "opencode-v2" && target !== "kilo") fail(`unknown target: ${target} (expected opencode/opencode-v2/kilo/all)`);
+    if (target !== "opencode" && target !== "opencode-v2" && target !== "kilo")
+      fail(`unknown target: ${target} (expected opencode/opencode-v2/kilo/all)`);
   }
   return [...new Set(targets)];
 }
@@ -105,8 +115,15 @@ export function parseTargetChoice(input, choices, defaults = choices) {
   const selected = [];
   for (const token of trimmed.split(/[\s,]+/).filter((entry) => entry.length > 0)) {
     const index = Number.parseInt(token, 10);
-    if (!Number.isInteger(index) || index < 1 || index > choices.length || String(index) !== token) {
-      fail(`invalid selection "${token}" (expected ${choices.map((_, i) => i + 1).join("/")} or Enter)`);
+    if (
+      !Number.isInteger(index) ||
+      index < 1 ||
+      index > choices.length ||
+      String(index) !== token
+    ) {
+      fail(
+        `invalid selection "${token}" (expected ${choices.map((_, i) => i + 1).join("/")} or Enter)`,
+      );
     }
     selected.push(choices[index - 1]);
   }
@@ -169,7 +186,9 @@ export function assertKnownArgs(command, argv) {
     const arg = argv[index];
     if (!arg.startsWith("-")) {
       const sibling = COMMANDS.includes(arg) ? `; run "oc-go-usage-display-${arg}" instead` : "";
-      fail(`unexpected argument "${arg}" (oc-go-usage-display-${command} takes flags only: ${accepted})${sibling}`);
+      fail(
+        `unexpected argument "${arg}" (oc-go-usage-display-${command} takes flags only: ${accepted})${sibling}`,
+      );
     }
     const equals = arg.indexOf("=");
     const name = equals === -1 ? arg : arg.slice(0, equals);
@@ -181,8 +200,14 @@ export function assertKnownArgs(command, argv) {
     if (hint === undefined) {
       fail(`unexpected argument "${name}" (oc-go-usage-display-${command} takes: ${accepted})`);
     }
-    if (equals !== -1) continue;
+    if (equals !== -1) {
+      if (arg.slice(equals + 1).trim().length === 0)
+        fail(`empty value for ${name} (expected ${hint})`);
+      continue;
+    }
     const value = argv[index + 1];
+    if (value !== undefined && value.trim().length === 0)
+      fail(`empty value for ${name} (expected ${hint})`);
     if (value === undefined || value.startsWith("--")) {
       fail(`missing value for ${name} (expected ${hint})`);
     }

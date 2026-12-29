@@ -3,19 +3,22 @@
 //
 // v2 slot claims are painted exactly once: the host builds the claim's element
 // at mount and never repaints on a plugin signal write (the plugin and the host
-// run separate reactive graphs). A claim that returned `null` before a session
-// existed therefore stays `null` for the life of the TUI. Everything here is
-// built from plain values captured at paint time, and the panel repaints by
-// disposing its claim and registering a new one -- a fresh mount is a fresh
-// initial paint, which always lands.
+// run separate reactive graphs), but it does call `render` again whenever the
+// slot input changes. Everything here is built from plain values captured at
+// paint time; a changed visible output repaints by disposing the claim and
+// registering a new one, and a changed session is served by the existing
+// claim's next render, which builds that session's paint for its own surface.
 //
 // The mounted slot input is the only trustworthy source of the active session:
-// `ui.router.current()` reports `home` while a session is on screen.
+// `ui.router.current()` reports `home` while a session is on screen. Each
+// surface tracks the session its own renders report -- never the other's.
 //
 // Theme: `ctx.theme` is a `ResolvedTheme` (`text.base`, `text.muted`,
 // `text.feedback.error.base`, ...) holding `Color` objects rather than the v1
-// flat `TuiThemeCurrent` strings. It is adapted once into the shape the shared
-// renderers already take; OpenTUI accepts those `Color` objects directly.
+// flat `TuiThemeCurrent` strings. It is re-adapted on every sidebar paint into
+// the shape the shared renderers already take (OpenTUI accepts those `Color`
+// objects directly); a changed used colour forces a repaint, while a freshly
+// allocated but equal colour does not.
 
 import { Plugin } from "@opencode/plugin/tui";
 import { For } from "solid-js";
@@ -24,7 +27,9 @@ import {
   createUsageStore,
   GoStatusline,
   GoUsageBlock,
+  KV_DISPLAY_KEY,
   MeterBar,
+  resolveSurfaceSelection,
   SectionHeader,
 } from "../tui-shared.js";
 import type { UsagePanelApi, UsageStore } from "../tui-shared.js";
@@ -35,12 +40,14 @@ import {
   weightGoModels,
   buildModelMixSummary,
   buildGoModelFooters,
+  buildPlanRows,
   formatPercentCell,
+  formatStatusline,
   meterSeverityForPercent,
   isGoUsageProvider,
 } from "../tui-helpers.js";
 import type { GoModelWeights } from "../tui-helpers.js";
-import { relevantReset, providerIdFromMessages } from "../helpers.js";
+import { relevantReset, providerIdFromMessages, isSnapshotEmpty } from "../helpers.js";
 import {
   MODELS_EMPTY_LABEL,
   OPENCODE_MODEL_NAME_MAX_CHARS,
@@ -53,6 +60,7 @@ import type { UsageSnapshot } from "../shared.js";
 const HOST = "opencode" as const;
 const TICK_MS = 30_000;
 const REPAINT_DEBOUNCE_MS = 400;
+const REPAINT_MAX_WAIT_MS = 2_000;
 
 function adaptTheme(source: any): TuiTheme {
   const text = source?.text ?? {};
@@ -73,6 +81,57 @@ function adaptTheme(source: any): TuiTheme {
     mode: () => "dark",
     ready: true,
   };
+}
+
+const unknownColourIds = new WeakMap<object, number>();
+let nextUnknownColourId = 1;
+
+function referenceColourKey(value: object): string {
+  let id = unknownColourIds.get(value);
+  if (id === undefined) {
+    id = nextUnknownColourId;
+    nextUnknownColourId += 1;
+    unknownColourIds.set(value, id);
+  }
+  return `ref:${id}`;
+}
+
+function tryColourKey(read: () => string | null): string {
+  try {
+    return read() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function colourValueKey(value: unknown): string {
+  if (typeof value === "string" || typeof value === "number") return `value:${String(value)}`;
+  if (value === null || value === undefined) return "";
+  const candidate = value as any;
+  const fromInts = tryColourKey(() => {
+    if (typeof candidate.toInts !== "function") return null;
+    const ints = candidate.toInts();
+    return Array.isArray(ints) || ArrayBuffer.isView(ints) ? `ints:${Array.from(ints as Iterable<unknown>).join(",")}` : null;
+  });
+  if (fromInts.length > 0) return fromInts;
+  const fromBuffer = tryColourKey(() => {
+    const buffer = candidate.buffer;
+    return Array.isArray(buffer) || ArrayBuffer.isView(buffer) ? `buffer:${Array.from(buffer as Iterable<unknown>).join(",")}` : null;
+  });
+  if (fromBuffer.length > 0) return fromBuffer;
+  const fromRgb = tryColourKey(() => {
+    if (typeof candidate.r !== "number" || typeof candidate.g !== "number" || typeof candidate.b !== "number") return null;
+    return `rgb:${candidate.r},${candidate.g},${candidate.b},${typeof candidate.a === "number" ? candidate.a : 1}`;
+  });
+  if (fromRgb.length > 0) return fromRgb;
+  const fromHex = tryColourKey(() => (typeof candidate.hex === "string" && candidate.hex.length > 0 ? `hex:${candidate.hex}` : null));
+  if (fromHex.length > 0) return fromHex;
+  return typeof value === "object" ? referenceColourKey(value) : "";
+}
+
+function themeColourValues(theme: TuiTheme): unknown[] {
+  const current = theme.current as any;
+  return [current.text, current.textMuted, current.error, current.warning, current.success, current.backgroundElement];
 }
 
 function WeightedModelRow(props: { theme: TuiTheme; model: GoModelWeights["models"][number] }) {
@@ -195,7 +254,7 @@ export default Plugin.define({
       const kv = {
         get<Value = unknown>(key: string, fallback?: Value): Value {
           try {
-            const value = (kvStore[0] as any)?.()[key];
+            const value = (kvStore[0] as any)?.[key];
             return value === undefined ? (fallback as Value) : (value as Value);
           } catch {
             return fallback as Value;
@@ -227,17 +286,50 @@ export default Plugin.define({
 
       const usageStore: UsageStore = createUsageStore(api, HOST);
       const collapse = createCollapseState(api);
-      const theme = adaptTheme(ctx.theme);
-      const surfaces = { sidebar: true, statusline: true };
+      const surfaceApi: UsagePanelApi = {
+        ...api,
+        kv: {
+          ...api.kv,
+          get<Value = unknown>(key: string, fallback?: Value): Value {
+            if (key === KV_DISPLAY_KEY) return fallback as Value;
+            return api.kv.get(key, fallback);
+          },
+        },
+      };
+      const surfaces = resolveSurfaceSelection(undefined, surfaceApi, HOST);
 
       let ready = false;
       let expanded = false;
-      let mountedSessionId = "";
-      let paintTimer: ReturnType<typeof setTimeout> | null = null;
-      let disposeSidebar: (() => void) | null = null;
-      let disposeStatusline: (() => void) | null = null;
-      let lastSidebarKey = "";
-      let lastStatuslineKey = "";
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      let maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+
+      type SidebarPaint = {
+        sessionId: string;
+        visible: boolean;
+        snapshot: UsageSnapshot | null;
+        theme: TuiTheme;
+        weights: GoModelWeights;
+        key: string;
+      };
+      type StatuslinePaint = {
+        sessionId: string;
+        visible: boolean;
+        snapshot: UsageSnapshot | null;
+        key: string;
+      };
+
+      const sidebarSurface = {
+        sessionId: "",
+        dispose: null as (() => void) | null,
+        key: "",
+        current: null as SidebarPaint | null,
+      };
+      const statuslineSurface = {
+        sessionId: "",
+        dispose: null as (() => void) | null,
+        key: "",
+        current: null as StatuslinePaint | null,
+      };
 
       function readSessionMessages(sessionId: string): readonly unknown[] {
         if (sessionId.length === 0) return [];
@@ -248,10 +340,10 @@ export default Plugin.define({
         }
       }
 
-      function renderedProviderId(sessionId: string): string | undefined {
+      function renderedProviderId(sessionId: string, messages?: readonly unknown[]): string | undefined {
         if (sessionId.length === 0) return undefined;
         try {
-          const fromMessages = providerIdFromMessages(readSessionMessages(sessionId) as any);
+          const fromMessages = providerIdFromMessages((messages ?? readSessionMessages(sessionId)) as any);
           if (fromMessages !== undefined) return fromMessages;
         } catch {
           // Fall through to the session record.
@@ -273,37 +365,72 @@ export default Plugin.define({
         return undefined;
       }
 
-      function noteSession(sessionId: unknown): string {
-        if (typeof sessionId === "string" && sessionId.length > 0) mountedSessionId = sessionId;
-        return mountedSessionId;
+      function authoritativeSessionId(input: any): string {
+        const sessionID = input?.sessionID;
+        return typeof sessionID === "string" && sessionID.length > 0 ? sessionID : "";
       }
 
-      function sidebarVisible(sessionId: string): boolean {
-        return (
-          sessionId.length > 0 &&
-          !collapse.isSidebarCollapsed() &&
-          isGoUsageProvider(renderedProviderId(sessionId))
-        );
+      function planOutputKey(snapshot: UsageSnapshot | null): unknown {
+        if (snapshot === null) return "loading";
+        if (snapshot.source === "unavailable") return ["unavailable", snapshot.apiError ?? "unavailable"];
+        const rows = buildPlanRows(snapshot).map((row) => [row.label, formatPercentCell(row.percent), row.severity]);
+        const reset = relevantReset(snapshot);
+        return [rows, reset === null ? null : [reset.label, reset.text]];
       }
 
-      function statuslineVisible(sessionId: string): boolean {
-        return (
-          sessionId.length > 0 &&
-          !collapse.isStatuslineCollapsed() &&
-          isGoUsageProvider(renderedProviderId(sessionId))
-        );
+      function modelsOutputKey(weights: GoModelWeights): unknown {
+        if (weights.goModels === 0) return ["empty", MODELS_EMPTY_LABEL];
+        if (!expanded) {
+          return [
+            "collapsed",
+            weights.goModels,
+            buildModelMixSummary(
+              weights.models.map((model) => ({
+                name: shortModelName(modelDisplayName(null, model.modelID, OPENCODE_MODEL_NAME_MAX_CHARS)),
+                share: model.share,
+              })),
+            ),
+          ];
+        }
+        return [
+          "expanded",
+          weights.goModels,
+          weights.models.map((model) => [
+            modelDisplayName(null, model.modelID, OPENCODE_MODEL_NAME_MAX_CHARS),
+            formatPercentCell(model.share),
+            meterSeverityForPercent(Math.round(model.share)),
+          ]),
+          buildGoModelFooters(weights),
+        ];
       }
 
-      function weightsFor(sessionId: string): GoModelWeights {
-        return weightGoModels(
-          aggregateModelUsageFromMessages(readSessionMessages(sessionId))?.models ?? [],
-        );
+      function buildSidebarPaint(sessionId: string): SidebarPaint {
+        const messages = readSessionMessages(sessionId);
+        const providerId = renderedProviderId(sessionId, messages);
+        const weights = weightGoModels(aggregateModelUsageFromMessages(messages)?.models ?? []);
+        const snapshot = usageStore.snapshot();
+        const theme = adaptTheme(ctx.theme);
+        const colours = themeColourValues(theme);
+        const visible =
+          sessionId.length > 0 && !collapse.isSidebarCollapsed() && isGoUsageProvider(providerId);
+        const key = visible
+          ? JSON.stringify(["visible", planOutputKey(snapshot), modelsOutputKey(weights), colours.map(colourValueKey)])
+          : "hidden";
+        return { sessionId, visible, snapshot, theme, weights, key };
       }
 
-      function snapshotKey(snapshot: UsageSnapshot | null): unknown {
-        return snapshot === null
-          ? null
-          : [snapshot.source, snapshot.fetchedAt, snapshot.apiError ?? null];
+      function buildStatuslinePaint(sessionId: string): StatuslinePaint {
+        const messages = readSessionMessages(sessionId);
+        const providerId = renderedProviderId(sessionId, messages);
+        const snapshot = usageStore.snapshot();
+        const visible =
+          sessionId.length > 0 && !collapse.isStatuslineCollapsed() && isGoUsageProvider(providerId);
+        const key = !visible
+          ? "hidden"
+          : snapshot === null || isSnapshotEmpty(snapshot)
+            ? "blank"
+            : formatStatusline(snapshot);
+        return { sessionId, visible, snapshot, key };
       }
 
       function toggleExpanded(): void {
@@ -311,75 +438,124 @@ export default Plugin.define({
         paintSidebar(true);
       }
 
+      function renderSidebar(input: any) {
+        const sid = authoritativeSessionId(input);
+        if (sid.length === 0) return null;
+        if (sid !== sidebarSurface.sessionId) sidebarSurface.sessionId = sid;
+        let paint = sidebarSurface.current;
+        if (paint === null || paint.sessionId !== sid) {
+          try {
+            paint = buildSidebarPaint(sid);
+          } catch {
+            return null;
+          }
+          sidebarSurface.current = paint;
+          sidebarSurface.key = paint.key;
+        }
+        if (!paint.visible) return null;
+        return (
+          <SidebarPanel
+            api={api}
+            theme={paint.theme}
+            snapshot={paint.snapshot}
+            weights={paint.weights}
+            expanded={expanded}
+            onToggle={toggleExpanded}
+          />
+        );
+      }
+
+      function renderStatusline(input: any) {
+        const sid = authoritativeSessionId(input);
+        if (sid.length === 0) return null;
+        if (sid !== statuslineSurface.sessionId) statuslineSurface.sessionId = sid;
+        let paint = statuslineSurface.current;
+        if (paint === null || paint.sessionId !== sid) {
+          try {
+            paint = buildStatuslinePaint(sid);
+          } catch {
+            return null;
+          }
+          statuslineSurface.current = paint;
+          statuslineSurface.key = paint.key;
+        }
+        if (!paint.visible) return null;
+        const snapshot = paint.snapshot;
+        return <GoStatusline snapshot={() => snapshot} />;
+      }
+
       function paintSidebar(force = false): void {
         if (cleaned || !surfaces.sidebar) return;
-        const sessionId = mountedSessionId;
-        const snapshot = usageStore.snapshot();
-        const key = JSON.stringify([
-          sessionId,
-          snapshotKey(snapshot),
-          expanded,
-          expanded ? null : Math.floor(Date.now() / TICK_MS),
-        ]);
-        if (!force && key === lastSidebarKey) return;
-        lastSidebarKey = key;
+        let paint: SidebarPaint;
+        try {
+          paint = buildSidebarPaint(sidebarSurface.sessionId);
+        } catch {
+          return;
+        }
+        if (!force && paint.key === sidebarSurface.key) {
+          sidebarSurface.current = paint;
+          return;
+        }
+        sidebarSurface.current = paint;
 
         try {
-          disposeSidebar?.();
+          sidebarSurface.dispose?.();
         } catch {
           // Host-owned claim teardown is best-effort.
         }
-        disposeSidebar = null;
+        sidebarSurface.dispose = null;
 
+        let registered: unknown;
         try {
-          disposeSidebar = ctx.ui.slot({
+          registered = ctx.ui.slot({
             append: "sidebar.content",
-            render: (input: any) => {
-              const sid = noteSession(input?.sessionID);
-              if (!sidebarVisible(sid)) return null;
-              return (
-                <SidebarPanel
-                  api={api}
-                  theme={theme}
-                  snapshot={snapshot}
-                  weights={weightsFor(sid)}
-                  expanded={expanded}
-                  onToggle={toggleExpanded}
-                />
-              );
-            },
+            render: (input: any) => renderSidebar(input),
           });
         } catch {
-          disposeSidebar = null;
+          sidebarSurface.key = "";
+          sidebarSurface.current = null;
+          return;
         }
+        sidebarSurface.dispose = typeof registered === "function" ? (registered as () => void) : null;
+        sidebarSurface.key = paint.key;
+        sidebarSurface.current = paint;
       }
 
       function paintStatusline(force = false): void {
         if (cleaned || !surfaces.statusline) return;
-        const snapshot = usageStore.snapshot();
-        const key = JSON.stringify([mountedSessionId, snapshotKey(snapshot), Math.floor(Date.now() / TICK_MS)]);
-        if (!force && key === lastStatuslineKey) return;
-        lastStatuslineKey = key;
+        let paint: StatuslinePaint;
+        try {
+          paint = buildStatuslinePaint(statuslineSurface.sessionId);
+        } catch {
+          return;
+        }
+        if (!force && paint.key === statuslineSurface.key) {
+          statuslineSurface.current = paint;
+          return;
+        }
+        statuslineSurface.current = paint;
 
         try {
-          disposeStatusline?.();
+          statuslineSurface.dispose?.();
         } catch {
           // Host-owned claim teardown is best-effort.
         }
-        disposeStatusline = null;
+        statuslineSurface.dispose = null;
 
+        let registered: unknown;
         try {
-          disposeStatusline = ctx.ui.slot({
+          registered = ctx.ui.slot({
             append: "prompt.footer.status",
-            render: (input: any) => {
-              const sid = noteSession(input?.sessionID);
-              if (!statuslineVisible(sid)) return null;
-              return <GoStatusline snapshot={() => snapshot} />;
-            },
+            render: (input: any) => renderStatusline(input),
           });
         } catch {
-          disposeStatusline = null;
+          statuslineSurface.key = "";
+          statuslineSurface.current = null;
+          return;
         }
+        statuslineSurface.dispose = typeof registered === "function" ? (registered as () => void) : null;
+        statuslineSurface.key = paint.key;
+        statuslineSurface.current = paint;
       }
 
       function paint(): void {
@@ -388,13 +564,25 @@ export default Plugin.define({
         paintStatusline();
       }
 
+      function clearPaintTimers(): void {
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        if (maxWaitTimer !== null) clearTimeout(maxWaitTimer);
+        debounceTimer = null;
+        maxWaitTimer = null;
+      }
+
+      function fireScheduledPaint(): void {
+        clearPaintTimers();
+        paint();
+      }
+
       function schedulePaint(): void {
         if (cleaned) return;
-        if (paintTimer !== null) clearTimeout(paintTimer);
-        paintTimer = setTimeout(() => {
-          paintTimer = null;
-          paint();
-        }, REPAINT_DEBOUNCE_MS);
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(fireScheduledPaint, REPAINT_DEBOUNCE_MS);
+        if (maxWaitTimer === null) {
+          maxWaitTimer = setTimeout(fireScheduledPaint, REPAINT_MAX_WAIT_MS);
+        }
       }
 
       timers.push(setInterval(schedulePaint, TICK_MS));
@@ -423,7 +611,7 @@ export default Plugin.define({
 
       return () => {
         cleaned = true;
-        if (paintTimer !== null) clearTimeout(paintTimer);
+        clearPaintTimers();
         for (const timer of timers) clearInterval(timer);
         for (const dispose of disposers) {
           try {
@@ -433,8 +621,8 @@ export default Plugin.define({
           }
         }
         try {
-          disposeSidebar?.();
-          disposeStatusline?.();
+          sidebarSurface.dispose?.();
+          statuslineSurface.dispose?.();
         } catch {
           // Host-owned claim teardown is best-effort.
         }
