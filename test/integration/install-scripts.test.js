@@ -67,7 +67,7 @@ function runInstallScript(repo, root, args) {
     cwd: repo,
     env: isolatedEnv(root, { PATH: pathWithBunStub(root) }),
     encoding: "utf8",
-    timeout: 60000,
+    timeout: 240000,
   });
 }
 

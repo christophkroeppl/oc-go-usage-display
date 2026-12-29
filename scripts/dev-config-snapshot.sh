@@ -121,8 +121,10 @@ replace_target() {
   mkdir -p "$(dirname "$1")"
 }
 restored=0; removed=0; noop=0
+MANIFEST_RELS=()
 while IFS=$'\t' read -r state mrel; do
   [[ -n "$mrel" ]] || continue
+  MANIFEST_RELS+=("$mrel")
   case "$mrel" in /*|*..*) die "unsafe path in manifest: $mrel" ;; esac
   if [[ "$mrel" == kilo/* ]]; then
     [[ "$KILO_INCLUDED" == "1" ]] || die "snapshot contains kilo entries; pass --kilo-config-dir (or set KILO_CONFIG_DIR) to restore them"
@@ -156,6 +158,29 @@ while IFS=$'\t' read -r state mrel; do
     die "unknown manifest state '$state' for $rel"
   fi
 done < "$SNAPSHOT/manifest"
+in_manifest() {
+  local needle="$1" known
+  for known in "${MANIFEST_RELS[@]}"; do
+    [[ "$known" == "$needle" ]] && return 0
+  done
+  return 1
+}
+for known_rel in "${RELS[@]}"; do
+  if ! in_manifest "$known_rel"; then
+    if [[ -L "$CONFIG_ABS/$known_rel" || -f "$CONFIG_ABS/$known_rel" ]]; then
+      log "warning: $known_rel exists but is not in the snapshot manifest; leaving it untouched"
+    fi
+  fi
+done
+if [[ "$KILO_INCLUDED" == "1" ]]; then
+  for known_rel in "${KILO_RELS[@]}"; do
+    if ! in_manifest "kilo/$known_rel"; then
+      if [[ -L "$KILO_CONFIG_ABS/$known_rel" || -f "$KILO_CONFIG_ABS/$known_rel" ]]; then
+        log "warning: kilo/$known_rel exists but is not in the snapshot manifest; leaving it untouched"
+      fi
+    fi
+  done
+fi
 log "config dir: $CONFIG_ABS"
 if [[ "$KILO_INCLUDED" == "1" ]]; then log "kilo config dir: $KILO_CONFIG_ABS"; fi
 log "restore complete: $restored restored, $removed removed, $noop untouched"

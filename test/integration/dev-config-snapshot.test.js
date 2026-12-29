@@ -37,6 +37,8 @@ function runSnapshot(args, { env = {} } = {}) {
   const base = { ...process.env };
   // Never inherit an ambient config pointer: each case passes explicit flags.
   delete base.OPENCODE_CONFIG_DIR;
+  delete base.KILO_CONFIG_DIR;
+  delete base.XDG_CONFIG_HOME;
   const result = spawnSync("bash", [SNAPSHOT_SCRIPT, ...args], {
     env: { ...base, ...env },
     encoding: "utf8",
@@ -343,6 +345,28 @@ test("dev-config-snapshot: empty flag values are rejected", () => {
       assert.equal(result.code, 1, `${args.join(" ")}: ${result.stderr}`);
       assert.match(result.stderr, /requires a value/);
     }
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("dev-config-snapshot: restore from an old manifest warns about unmanaged known paths and keeps them", () => {
+  const tmp = makeTempDir();
+  try {
+    const configDir = path.join(tmp.dir, "config");
+    fs.mkdirSync(configDir, { recursive: true });
+    const snapshot = path.join(tmp.dir, "old-snapshot");
+    fs.mkdirSync(path.join(snapshot, "files"), { recursive: true });
+    fs.writeFileSync(path.join(snapshot, "files", "opencode.jsonc"), '{ "plugin": ["old"] }\n');
+    fs.writeFileSync(path.join(snapshot, "manifest"), "present\topencode.jsonc\n");
+    fs.writeFileSync(path.join(configDir, "opencode.jsonc"), "{}\n");
+    fs.writeFileSync(path.join(configDir, "tui.json"), '{ "plugin": ["keep"] }\n');
+
+    const result = restore(snapshot, configDir);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /warning: tui\.json exists but is not in the snapshot manifest/);
+    assert.equal(fs.readFileSync(path.join(configDir, "tui.json"), "utf8"), '{ "plugin": ["keep"] }\n');
+    assert.equal(fs.readFileSync(path.join(configDir, "opencode.jsonc"), "utf8"), '{ "plugin": ["old"] }\n');
   } finally {
     tmp.cleanup();
   }

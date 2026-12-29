@@ -28,6 +28,7 @@ const HERMETIC_KEYS = [
   "XDG_STATE_HOME",
   "XDG_CACHE_HOME",
   "OPENCODE_CONFIG_DIR",
+  "KILO_CONFIG_DIR",
 ];
 
 // Secret-bearing vars are removed so an ambient developer shell can never leak
@@ -100,6 +101,7 @@ export function isolatedEnv(root, overrides = {}, { allowSecrets = [] } = {}) {
       XDG_STATE_HOME: path.join(root, "xdg-state"),
       XDG_CACHE_HOME: path.join(root, "xdg-cache"),
       OPENCODE_CONFIG_DIR: path.join(root, "config"),
+      KILO_CONFIG_DIR: path.join(root, "kilo-config"),
       // Both hosts are mocked: a child may be either binary, and each entry only
       // reads its own prefix.
       OPENCODE_OC_GO_MOCK: "1",
@@ -184,10 +186,10 @@ export function bunPathStub(root) {
   const stubDir = path.join(root, "bun-stub-bin");
   fs.mkdirSync(stubDir, { recursive: true });
   const lines = ["#!/bin/sh"];
-  for (const key of ["HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
-    const value = process.env[key];
-    lines.push(value === undefined ? `unset ${key}` : `export ${key}=${shQuote(value)}`);
-  }
+  const derivedHome = realBun.match(/^(\/(?:home|Users)\/[^/]+)\//)?.[1];
+  lines.push(`export HOME=${shQuote(derivedHome ?? process.env.HOME ?? "")}`);
+  lines.push("unset XDG_DATA_HOME");
+  lines.push("unset XDG_CACHE_HOME");
   lines.push(`exec ${shQuote(realBun)} "$@"`);
   fs.writeFileSync(path.join(stubDir, "bun"), `${lines.join("\n")}\n`, { mode: 0o755 });
   return stubDir;
