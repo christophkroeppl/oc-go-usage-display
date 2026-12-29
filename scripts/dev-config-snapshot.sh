@@ -44,11 +44,11 @@ abspath() {
 take_arg() { [[ $# -ge 2 && "$2" =~ [^[:space:]] && "$2" != -* ]] || die "$1 requires a value"; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --backup-dir=*|--snapshot=*) [[ "${1#*=}" =~ [^[:space:]] ]] || die "$1 requires a value"; BACKUP_DIR="${1#*=}"; shift ;;
+    --backup-dir=*|--snapshot=*) take_arg "${1%%=*}" "${1#*=}"; BACKUP_DIR="${1#*=}"; shift ;;
     --backup-dir|--snapshot) take_arg "$1" "${2:-}"; BACKUP_DIR="$2"; shift 2 ;;
-    --config-dir=*) [[ "${1#*=}" =~ [^[:space:]] ]] || die "$1 requires a value"; CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --config-dir=*) take_arg "${1%%=*}" "${1#*=}"; CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --config-dir) take_arg "$1" "${2:-}"; CONFIG_DIR_ARG="$2"; shift 2 ;;
-    --kilo-config-dir=*) [[ "${1#*=}" =~ [^[:space:]] ]] || die "$1 requires a value"; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --kilo-config-dir=*) take_arg "${1%%=*}" "${1#*=}"; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --kilo-config-dir) take_arg "$1" "${2:-}"; KILO_CONFIG_DIR_ARG="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown flag '$1' (see --help)" ;;

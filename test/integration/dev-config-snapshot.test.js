@@ -342,6 +342,7 @@ test("dev-config-snapshot: empty flag values are rejected", () => {
       ["save", "--kilo-config-dir="],
       ["save", "--backup-dir="],
       ["restore", "--backup-dir="],
+      ["save", "--config-dir=--backup-dir"],
     ]) {
       const result = runSnapshot(args, { env: { HOME: path.join(tmp.dir, "home") } });
       assert.equal(result.code, 1, `${args.join(" ")}: ${result.stderr}`);

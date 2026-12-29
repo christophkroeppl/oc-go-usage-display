@@ -39,9 +39,8 @@ try {
     });
     if (targets.length === 0) {
       if (info !== null && info.source === "dirs") {
-        fail(
-          `no installed plugin found for the hosts selected by --config-dir (${candidates.join(", ")}): ${hostDirFromArgv(candidates[0], argv)}`,
-        );
+        const dirs = candidates.map((host) => `${host} (${hostDirFromArgv(host, argv)})`);
+        fail(`no installed plugin found in the selected config dir(s): ${dirs.join(", ")}`);
       }
       targets = ["opencode"];
     }

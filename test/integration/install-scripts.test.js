@@ -182,6 +182,7 @@ test("install.sh and install-dev.sh reject empty flag values before doing anythi
       [path.join(REPO_DIR, "install-dev.sh"), ["--config-dir", "   "]],
       [path.join(REPO_DIR, "install-dev.sh"), ["--target=   "]],
       [path.join(REPO_DIR, "install-dev.sh"), ["--branch", "--workflow"]],
+      [path.join(REPO_DIR, "install-dev.sh"), ["--sidebar=--statusline=1"]],
     ]) {
       const result = spawnSync("bash", [script, ...args], {
         cwd: tmp.dir,
@@ -197,6 +198,70 @@ test("install.sh and install-dev.sh reject empty flag values before doing anythi
       assert.match(result.stderr, /empty value|requires a value/);
     }
     assert.equal(fs.existsSync(path.join(tmp.dir, "plugins")), false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-dev.sh snapshots and installs into the same dirs when they are given relative", () => {
+  const tmp = makeTempDir();
+  try {
+    // A checkout copy with stubbed gh/bun and a stubbed downloaded CLI, so the
+    // script's own path handling is all that runs.
+    const checkout = path.join(tmp.dir, "checkout");
+    const caller = path.join(tmp.dir, "caller");
+    const stubs = path.join(tmp.dir, "stubs");
+    const cliDir = path.join(checkout, "node_modules", "oc-go-usage-display", "bin");
+    for (const dir of [path.join(checkout, "scripts"), path.join(caller, "cfg"), path.join(caller, "kcfg"), stubs, cliDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    for (const file of ["install-dev.sh", "scripts/dev-config-snapshot.sh"]) {
+      fs.copyFileSync(path.join(REPO_DIR, file), path.join(checkout, file));
+      fs.chmodSync(path.join(checkout, file), 0o755);
+    }
+    fs.writeFileSync(path.join(caller, "cfg", "opencode.jsonc"), "{}\n");
+    for (const name of ["init", "show", "status"]) {
+      fs.writeFileSync(
+        path.join(cliDir, `oc-go-usage-display-${name}.js`),
+        `console.log("${name}-args " + JSON.stringify(process.argv.slice(2)));\n`,
+      );
+    }
+    const stub = (name, body) => fs.writeFileSync(path.join(stubs, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    stub("bun", 'if [ "$1" = install ]; then echo "bun-install $*"; else echo oc-go-usage-display; fi');
+    // The running runtime, not whatever version-manager shim `node` resolves to.
+    stub("node", `exec '${process.execPath}' "$@"`);
+    stub(
+      "gh",
+      [
+        '[ "$1" = run ] || exit 0',
+        'while [ $# -gt 0 ]; do [ "$1" = -D ] && out="$2"; shift; done',
+        'work="$(mktemp -d)"; mkdir -p "$work/package/dist" "$work/package/bin"',
+        'touch "$work/package/dist/index.js" "$work/package/bin/oc-go-usage-display-init.js"',
+        'tar -czf "$out/dev.tgz" -C "$work" package; rm -rf "$work"',
+      ].join("\n"),
+    );
+
+    const env = isolatedEnv(tmp.dir);
+    const result = spawnSync(
+      "bash",
+      [
+        path.join(checkout, "install-dev.sh"),
+        "--run-id=1",
+        "--config-dir=cfg",
+        "--kilo-config-dir=kcfg",
+        "--backup-dir=backup",
+        "--target=all",
+      ],
+      { cwd: caller, env: { ...env, PATH: `${stubs}:${env.PATH}` }, encoding: "utf8", timeout: 60000 },
+    );
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const initArgs = JSON.parse(/^init-args (.*)$/m.exec(result.stdout)[1]);
+    const real = fs.realpathSync(caller);
+    assert.equal(initArgs[initArgs.indexOf("--config-dir") + 1], path.join(real, "cfg"));
+    assert.equal(initArgs[initArgs.indexOf("--kilo-config-dir") + 1], path.join(real, "kcfg"));
+    assert.ok(result.stdout.includes(`file:${path.join(real, "tmp-dev", "dev.tgz")}`), result.stdout);
+    const snapshot = /^config snapshot: (.*)$/m.exec(result.stdout)[1];
+    assert.equal(fs.readFileSync(path.join(snapshot, "files", "opencode.jsonc"), "utf8"), "{}\n");
   } finally {
     tmp.cleanup();
   }

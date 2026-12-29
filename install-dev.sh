@@ -98,10 +98,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --sidebar=*|--statusline=*)
-      if [[ "${1#*=}" =~ ^[[:space:]]*$ ]]; then
-        echo "error: ${1%%=*} requires a value (0/1)" >&2
-        exit 1
-      fi
+      need_value "${1%%=*}" "${1#*=}"
       INIT_ARGS+=("$1"); shift ;;
     --sidebar|--statusline)
       need_value "$1" "${2:-}"
@@ -228,7 +225,8 @@ if [[ "${#TARBALLS[@]}" -ne 1 ]]; then
   echo "error: expected exactly one *.tgz in $DIR, found ${#TARBALLS[@]}" >&2
   exit 1
 fi
-TARBALL="${TARBALLS[0]}"
+# Absolute, because the install below runs from the script's own directory.
+TARBALL="$(resolve_abs "${TARBALLS[0]}")"
 echo "tarball: $TARBALL"
 
 TARBALL_LIST="$(tar -tzf "$TARBALL")"
@@ -244,6 +242,15 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "dry-run: stopping after download (run $RUN_ID -> $TARBALL)"
   exit 0
 fi
+
+# The snapshot runs in the caller's directory and the install in the script's, so
+# a relative config dir would name two different places: the snapshot would not
+# cover the files the install changes. Pin every one before either runs.
+if [[ -n "$CONFIG_DIR_ARG" ]]; then CONFIG_DIR_ARG="$(resolve_abs "$CONFIG_DIR_ARG")"; fi
+if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then KILO_CONFIG_DIR_ARG="$(resolve_abs "$KILO_CONFIG_DIR_ARG")"; fi
+for var in OPENCODE_CONFIG_DIR KILO_CONFIG_DIR XDG_CONFIG_HOME; do
+  if [[ -n "${!var:-}" ]]; then export "$var=$(resolve_abs "${!var}")"; fi
+done
 
 if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then
   RESOLVED_KILO_DIR="$KILO_CONFIG_DIR_ARG"

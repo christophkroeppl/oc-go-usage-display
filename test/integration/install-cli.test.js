@@ -869,7 +869,7 @@ test("install-cli status --config-dir on an empty dir fails with a clear message
       { root: tmp.root, cwd: REPO_DIR, timeout: 60000 },
     );
     assert.equal(status.code, 1, `expected exit 1, got ${status.code}: ${status.stdout}`);
-    assert.match(status.stderr, /no installed plugin found for the hosts selected by --config-dir/);
+    assert.match(status.stderr, /no installed plugin found in the selected config dir/);
   } finally {
     tmp.cleanup();
   }
