@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.2.1](https://github.com/christophkroeppl/oc-go-usage-display/compare/v2.2.0...v2.2.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cli:** keep comments and options when editing host configs, and check every config before changing any ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **cli:** keep the temp copy of a private config private ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **cli:** make the dev install snapshot private, complete and taken from the dirs it changes ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **cli:** rebuild stale bundles in install.sh and after an update pull ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **cli:** use opencode.json when it is the only config and honor XDG_CONFIG_HOME ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **cli:** wait for the answer at the host prompt and cancel on EOF or Ctrl-C ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* correct usage displays and make installs safer on every host ([#14](https://github.com/christophkroeppl/oc-go-usage-display/issues/14)) ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **server:** find the opencode credential in the opencode v2 key lookup ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **sidebar:** hand Kilo's own usage panel back when the plugin stops drawing in its place ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **sidebar:** keep the last good usage per session and follow live theme changes ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **sidebar:** show real per-model usage in opencode v2 and keep sessions apart ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+* **statusline:** update after mount instead of keeping the first reading ([f8ae7b5](https://github.com/christophkroeppl/oc-go-usage-display/commit/f8ae7b532dd988851cdaf0b93dad356c6589c4d8))
+
 ## [2.2.0](https://github.com/christophkroeppl/oc-go-usage-display/compare/v2.1.0...v2.2.0) (2026-12-29)
 
 
