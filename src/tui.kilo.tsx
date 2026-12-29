@@ -244,6 +244,33 @@ async function fetchSessionModelUsage(
   }
 }
 
+// Whether dollar amounts may be shown for this session, per Kilo 7.11's
+// `client.session.visibility` (`GET /session/{sessionID}/visibility`,
+// `{ sessionID }` path param, same shape as `sessionModelUsage` above). The
+// SDK types it as `SessionDollarVisibility`:
+//   - `visible`      -> show cost
+//   - `restricted`   -> hide cost
+//   - `unavailable`  -> hide cost
+// Anything else -- an older host without the method, a failed call, a
+// malformed payload, a status this build does not know -- shows cost: the
+// failure mode of a visibility probe must never blank a column the host
+// itself would have drawn, and it must never disturb the usage numbers
+// fetched beside it.
+async function fetchSessionCostVisibility(api: TuiPluginApi, sessionId: string): Promise<boolean> {
+  if (sessionId.length === 0) return true;
+  try {
+    const visibility = api.client.session?.visibility;
+    if (typeof visibility !== "function") return true;
+    const result = await visibility.call(api.client.session, { sessionID: sessionId });
+    const data: unknown = (result as { data?: unknown } | null | undefined)?.data;
+    const status =
+      data !== null && typeof data === "object" ? (data as { status?: unknown }).status : undefined;
+    return status !== "restricted" && status !== "unavailable";
+  } catch {
+    return true;
+  }
+}
+
 // Whether `sessionId` is the rendered session or one of its descendants: the
 // endpoint sums the tree, so a step finished in a child session moves our
 // numbers too. Mirrors the check Kilo makes before it refetches.
@@ -381,6 +408,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     goTotal: number;
     expandedModels: () => ReadonlySet<string>;
     onToggleModel: (key: string) => void;
+    showCost: () => boolean;
   }) {
     const isGo = props.group.providerID === GO_PROVIDER_ID;
     return (
@@ -407,16 +435,20 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
                 Steps
               </text>
             </box>
-            <box
-              width={KILO_COST_COLUMN_WIDTH}
-              flexDirection="row"
-              flexShrink={0}
-              justifyContent="flex-end"
-            >
-              <text fg={props.theme.current.textMuted} wrapMode="none">
-                Cost
-              </text>
-            </box>
+            {reactiveChild(() =>
+              props.showCost() ? (
+                <box
+                  width={KILO_COST_COLUMN_WIDTH}
+                  flexDirection="row"
+                  flexShrink={0}
+                  justifyContent="flex-end"
+                >
+                  <text fg={props.theme.current.textMuted} wrapMode="none">
+                    Cost
+                  </text>
+                </box>
+              ) : null,
+            )}
           </box>
         </Show>
         <For each={props.group.models}>
@@ -430,6 +462,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
                 expanded={() => props.expandedModels().has(key)}
                 goShare={() => mockGoShare(HOST) ?? goSharePercent(usageTokenCount(model.tokens), props.goTotal)}
                 onToggle={() => props.onToggleModel(key)}
+                showCost={props.showCost}
               />
             );
           }}
@@ -445,6 +478,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     expanded: () => boolean;
     goShare: () => number;
     onToggle: () => void;
+    showCost: () => boolean;
   }) {
     const detail = createMemo(() =>
       props.expanded() ? (
@@ -481,16 +515,20 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
               {formatUsageCount(props.model.steps)}
             </text>
           </box>
-          <box
-            width={KILO_COST_COLUMN_WIDTH}
-            flexDirection="row"
-            flexShrink={0}
-            justifyContent="flex-end"
-          >
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {formatUsageCost(props.model.cost)}
-            </text>
-          </box>
+          {reactiveChild(() =>
+            props.showCost() ? (
+              <box
+                width={KILO_COST_COLUMN_WIDTH}
+                flexDirection="row"
+                flexShrink={0}
+                justifyContent="flex-end"
+              >
+                <text fg={props.theme.current.textMuted} wrapMode="none">
+                  {formatUsageCost(props.model.cost)}
+                </text>
+              </box>
+            ) : null,
+          )}
         </box>
         <Show when={props.isGo}>
           <box paddingLeft={2}>
@@ -506,6 +544,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     theme: TuiTheme;
     usage: () => SessionModelUsage | null;
     planRows: () => PlanRow[];
+    showCost: () => boolean;
   }) {
     const [isExpanded, setIsExpanded] = createSignal<boolean>(true);
     const [expandedModels, setExpandedModels] = createSignal<ReadonlySet<string>>(new Set());
@@ -558,6 +597,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
                 goTotal={goTotal}
                 expandedModels={expandedModels}
                 onToggleModel={toggleModel}
+                showCost={props.showCost}
               />
             )}
           </For>
@@ -583,23 +623,54 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   function GoIntegratedPanel(props: { theme: TuiTheme; sessionId: string }) {
     const [usage, setUsage] = createSignal<SessionModelUsage | null>(null);
     const [loadFailed, setLoadFailed] = createSignal<boolean>(false);
+    // Dollar visibility, refetched on the same cadence and under the same
+    // session guard as the usage above. Defaults to shown: a missing or
+    // failed probe shows cost (see `fetchSessionCostVisibility`), and a
+    // `restricted` answer hides it even when the usage beside it is stale.
+    const [costVisible, setCostVisible] = createSignal<boolean>(true);
     const [refetchToken, setRefetchToken] = createSignal<number>(0);
     const [isTokensExpanded, setIsTokensExpanded] = createSignal<boolean>(true);
+    // The session `usage` belongs to. A failed refetch keeps the last good
+    // result for the SAME session (one bad response must not blank totals
+    // that were on screen a moment ago), but a session change clears it:
+    // another session's numbers are never a stale stand-in. Late results
+    // from a superseded session are dropped by the cleanup flag below and
+    // by this guard together.
+    let usageSessionId: string | null = null;
+    let failureLogged = false;
 
     createEffect(() => {
       const sessionId = props.sessionId;
       refetchToken();
       if (sessionId.length === 0) return;
+      if (usageSessionId !== sessionId) {
+        usageSessionId = sessionId;
+        setUsage(null);
+        setLoadFailed(false);
+        setCostVisible(true);
+        failureLogged = false;
+      }
       let cancelled = false;
       void fetchSessionModelUsage(api, sessionId).then((result) => {
-        if (cancelled) return;
-        setUsage(result);
-        // Log the transition, not every event: a step-finish storm must not
-        // fill the host log with the same line.
-        if (result === null && !loadFailed()) {
+        if (cancelled || usageSessionId !== sessionId) return;
+        if (result !== null) {
+          setUsage(result);
+          setLoadFailed(false);
+          failureLogged = false;
+          return;
+        }
+        // Keep the last good result for this session. Only a session with
+        // nothing good yet is in the failed state the panel labels. Log the
+        // transition into a failure streak, not every event.
+        if (!failureLogged) {
+          failureLogged = true;
           void logUsageError(api, "Session model usage unavailable (request failed)");
         }
-        setLoadFailed(result === null);
+        if (usage() === null) setLoadFailed(true);
+      });
+      void fetchSessionCostVisibility(api, sessionId).then((visible) => {
+        if (cancelled || usageSessionId !== sessionId) return;
+        setCostVisible(visible);
       });
       onCleanup(() => {
         cancelled = true;
@@ -664,7 +735,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       }
       return (
         <box flexDirection="column">
-          <For each={buildTokenUsageRows(data.totals)}>
+          <For
+            each={buildTokenUsageRows(data.totals).filter(
+              (row) => costVisible() || row.label !== "Cost",
+            )}
+          >
             {(row) => <LabeledValueRow theme={props.theme} row={row} />}
           </For>
         </box>
@@ -685,7 +760,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
           onToggle={() => setIsTokensExpanded((current) => !current)}
           body={tokenBody}
         />
-        <ModelsSection theme={props.theme} usage={usage} planRows={currentPlanRows} />
+        <ModelsSection theme={props.theme} usage={usage} planRows={currentPlanRows} showCost={costVisible} />
       </box>
     );
   }

@@ -66,6 +66,7 @@ async function bundleEntry(entry, outName, { withDefault = false } = {}) {
       `export { testRender } from "@opentui/solid";`,
       `export { jsx } from "@opentui/solid/jsx-runtime";`,
       `export { createSignal, createMemo, createEffect } from "solid-js";`,
+      `export { reactiveChild } from ${JSON.stringify(path.join(REPO_DIR, "src/tui-shared.tsx"))};`,
       `export { RGBA } from "@opentui/core";`,
       "",
     ].join("\n"),
@@ -286,6 +287,20 @@ test("ownership: a failed deactivate keeps the claim, so the next sync retries t
 
 // --- B2 at the entry boundary: init with the sidebar off, and onDispose ---
 
+const STUB_USAGE = {
+  sessionIDs: ["ses_stub"],
+  totals: { steps: 2, cost: 0.5, tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 10, write: 2 } } },
+  models: [
+    {
+      providerID: "opencode-go",
+      modelID: "mimo-v2.6-pro",
+      steps: 2,
+      cost: 0.5,
+      tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 10, write: 2 } },
+    },
+  ],
+};
+
 function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
   const kv = new Map();
   if (flag !== undefined) kv.set(RETIRED_KEY, flag);
@@ -293,6 +308,11 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
   const slotRegistrations = [];
   const disposers = [];
   const logs = [];
+  const eventHandlers = [];
+  // Mutable host behaviour the panel tests flip between refetches:
+  // `usage: "ok" | "fail" | (sessionID) => Promise<result>`,
+  // `visibility: {status} | "throws" | "missing"`.
+  const control = { usage: "ok", visibility: { status: "visible" }, usageBySession: null };
   const api = {
     kv: {
       get(key, fallback) {
@@ -319,7 +339,8 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
       },
     },
     event: {
-      on() {
+      on(type, handler) {
+        eventHandlers.push({ type, handler });
         return () => {};
       },
     },
@@ -350,20 +371,20 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
         },
       },
       kilocode: {
-        async sessionModelUsage() {
-          return {
-            data: {
-              sessionIDs: ["ses_stub"],
-              totals: { steps: 0, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
-              models: [],
-            },
-            error: undefined,
-          };
+        async sessionModelUsage(parameters) {
+          if (control.usageBySession !== null) {
+            const produce = control.usageBySession[parameters.sessionID];
+            if (produce !== undefined) return produce(parameters.sessionID);
+          }
+          if (control.usage === "fail") throw new Error("model-usage unavailable");
+          return { data: STUB_USAGE, error: undefined };
         },
       },
       session: {
         async visibility() {
-          return { data: { status: "visible" }, error: undefined };
+          if (control.visibility === "throws") throw new Error("visibility unavailable");
+          if (control.visibility === "missing") return undefined;
+          return { data: control.visibility, error: undefined };
         },
       },
     },
@@ -376,7 +397,7 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
       },
     },
   };
-  return { api, kv, state, slotRegistrations, disposers, logs };
+  return { api, kv, state, slotRegistrations, disposers, logs, eventHandlers, control };
 }
 
 const settle = async () => {
@@ -431,5 +452,247 @@ test("kilo onDispose restores a panel we retired, and only ours", async () => {
     assert.equal(theirs.kv.get(RETIRED_KEY), false);
   } finally {
     for (const dispose of theirs.disposers) await dispose();
+  }
+});
+
+// --- B4 + B6: the integrated panel's data lifecycle ---
+//
+// Mounted through the real Kilo entry's sidebar slot. The panel refetches on
+// `message.part.updated` step-finish events in the session tree; the tests
+// fire that same handler the host would.
+
+function makeFakeTheme(RGBA) {
+  const c = (hex) => RGBA.fromHex(hex);
+  return {
+    current: {
+      primary: c("#0000ff"),
+      secondary: c("#00ffff"),
+      accent: c("#ff00ff"),
+      error: c("#ff0000"),
+      warning: c("#ffa500"),
+      success: c("#00ff00"),
+      info: c("#0000ff"),
+      text: c("#ffffff"),
+      textMuted: c("#808080"),
+      background: c("#000000"),
+      backgroundElement: c("#111111"),
+      border: c("#333333"),
+      borderActive: c("#444444"),
+      borderSubtle: c("#222222"),
+      selectedListItemText: c("#ffffff"),
+      listHighlighterBackground: c("#222222"),
+      scrollbarThumb: c("#333333"),
+      scrollbarTrack: c("#111111"),
+      markdownLink: c("#0066ff"),
+      markdownLinkText: c("#0066ff"),
+      markdownCode: c("#ffa500"),
+      markdownBlockQuote: c("#808080"),
+      markdownEmph: c("#ffffff"),
+      markdownStrong: c("#ffffff"),
+      markdownH1: c("#ff0000"),
+      markdownH2: c("#ffa500"),
+      markdownH3: c("#ffff00"),
+      markdownH4: c("#00ff00"),
+      markdownH5: c("#00ffff"),
+      markdownH6: c("#ff00ff"),
+      markdownWorking: c("#808080"),
+      markdownError: c("#ff0000"),
+      diffAdded: c("#00ff00"),
+      diffRemoved: c("#ff0000"),
+      diffContext: c("#808080"),
+      diffHunkHeader: c("#808080"),
+      diffHighlightAdded: c("#00ff00"),
+      diffHighlightRemoved: c("#ff0000"),
+      editorCursor: c("#ffffff"),
+      editorLineNumber: c("#808080"),
+      editorActiveLineNumber: c("#ffffff"),
+      editorSelectedLine: c("#222222"),
+      editorSelectedText: c("#000000"),
+      editorInactiveLineNumber: c("#444444"),
+      syntaxComment: c("#808080"),
+      syntaxKeyword: c("#ff00ff"),
+      syntaxFunction: c("#0066ff"),
+      syntaxVariable: c("#ffffff"),
+      syntaxString: c("#00ff00"),
+      syntaxNumber: c("#ffa500"),
+      syntaxType: c("#00ffff"),
+      syntaxOperator: c("#ffffff"),
+      syntaxPunctuation: c("#808080"),
+      thinkingOpacity: c("#808080"),
+    },
+  };
+}
+
+// Mounted through the kilo bundle's own testRender: each esbuild bundle
+// carries its own solid copy, and a renderer from another bundle would drive
+// a different signal system than the panel's.
+async function mountIntegratedPanelKilo(stub, sessionId = "ses_stub") {
+  await kiloEntry.default.tui(stub.api, { sidebar: true, statusline: true, sidebar_mode: "integrated" });
+  const registration = stub.slotRegistrations.find((r) => "sidebar_content" in r.slots);
+  assert.ok(registration, "the sidebar band must be registered");
+  const slot = registration.slots.sidebar_content;
+  const theme = makeFakeTheme(kiloEntry.RGBA);
+  const setup = await kiloEntry.testRender(
+    () =>
+      kiloEntry.jsx("box", {
+        flexDirection: "column",
+        children: slot({ theme }, { session_id: sessionId }),
+      }),
+    { width: 72, height: 30 },
+  );
+  setup.renderer.start();
+  await setup.renderOnce();
+  return { setup, slot, theme };
+}
+
+function fireStepFinish(stub, sessionID = "ses_stub") {
+  const handler = stub.eventHandlers.find((h) => h.type === "message.part.updated")?.handler;
+  assert.ok(handler, "the panel must subscribe to step-finish events");
+  handler({ properties: { part: { type: "step-finish" }, sessionID } });
+}
+
+test("B4: a failed refetch keeps the last good usage for the same session", async () => {
+  const stub = makeKiloStubApi();
+  const { setup } = await mountIntegratedPanelKilo(stub);
+  try {
+    await setup.waitForFrame((f) => f.includes("$0.50") && f.includes("mimo-v2.6-pro"));
+    stub.control.usage = "fail";
+    fireStepFinish(stub);
+    // Give the failed refetch every chance to land...
+    await new Promise((r) => setTimeout(r, 150));
+    await setup.waitForVisualIdle();
+    const frame = setup.captureCharFrame();
+    assert.ok(frame.includes("$0.50"), "the good totals survive a failed refetch");
+    assert.ok(frame.includes("mimo-v2.6-pro"), "and so do the model rows");
+    assert.equal(frame.includes("Usage unavailable"), false, "stale-good is not the failed state");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
+  }
+});
+
+test("B4: a first-load failure shows unavailable, and the Go plan survives beside it", async () => {
+  const stub = makeKiloStubApi();
+  stub.control.usage = "fail";
+  const { setup } = await mountIntegratedPanelKilo(stub);
+  try {
+    await setup.waitForFrame((f) => f.includes("Usage unavailable"));
+    const frame = setup.captureCharFrame();
+    assert.ok(frame.includes("Go Plan"), "the plan comes from a different endpoint and stays on screen");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
+  }
+});
+
+test("B4: a session change clears the old usage and late results from the old session are dropped", async () => {
+  const stub = makeKiloStubApi();
+  let resolveSesOne;
+  const sesOnePromise = new Promise((resolve) => {
+    resolveSesOne = resolve;
+  });
+  const usageTwo = {
+    ...STUB_USAGE,
+    totals: { ...STUB_USAGE.totals, cost: 9.99 },
+    models: STUB_USAGE.models.map((m) => ({ ...m, cost: 9.99 })),
+  };
+  stub.control.usageBySession = {
+    ses_one: () => sesOnePromise,
+    ses_two: async () => ({ data: usageTwo, error: undefined }),
+  };
+  await kiloEntry.default.tui(stub.api, { sidebar: true, statusline: true, sidebar_mode: "integrated" });
+  const registration = stub.slotRegistrations.find((r) => "sidebar_content" in r.slots);
+  const slot = registration.slots.sidebar_content;
+  const theme = makeFakeTheme(kiloEntry.RGBA);
+  const [sessionId, setSessionId] = kiloEntry.createSignal("ses_one");
+  const setup = await kiloEntry.testRender(
+    () =>
+      kiloEntry.jsx("box", {
+        flexDirection: "column",
+        children: kiloEntry.reactiveChild(() => slot({ theme }, { session_id: sessionId() })),
+      }),
+    { width: 72, height: 30 },
+  );
+  setup.renderer.start();
+  await setup.renderOnce();
+  try {
+    await setup.waitForVisualIdle();
+    setSessionId("ses_two");
+    await setup.waitForFrame((f) => f.includes("$9.99"));
+    resolveSesOne({ data: STUB_USAGE, error: undefined });
+    await new Promise((r) => setTimeout(r, 150));
+    await setup.waitForVisualIdle();
+    const frame = setup.captureCharFrame();
+    assert.ok(frame.includes("$9.99"), "the current session's numbers stand");
+    assert.equal(frame.includes("$0.50"), false, "the late ses_one result was dropped, not applied");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
+  }
+});
+
+test("B6: cost shows when visibility is visible, hides header, row and cells when restricted or unavailable", async () => {
+  for (const [status, expectCost] of [
+    ["visible", true],
+    ["restricted", false],
+    ["unavailable", false],
+  ]) {
+    const stub = makeKiloStubApi();
+    stub.control.visibility = { status };
+    const { setup } = await mountIntegratedPanelKilo(stub);
+    try {
+      await setup.waitForFrame((f) => f.includes("mimo-v2.6-pro") && f.includes("Input"));
+      await setup.waitForVisualIdle();
+      const frame = setup.captureCharFrame();
+      assert.ok(frame.includes("mimo-v2.6-pro"), `${status}: model rows still render`);
+      assert.ok(frame.includes("Input"), `${status}: token totals still render`);
+      if (expectCost) {
+        assert.ok(frame.includes("$0.50"), `${status}: cost amount is shown`);
+        assert.ok(frame.includes("Cost"), `${status}: Cost header/row is shown`);
+      } else {
+        assert.equal(frame.includes("$0.50"), false, `${status}: no cost amount anywhere`);
+        assert.equal(frame.includes("Cost"), false, `${status}: no Cost row or header`);
+      }
+    } finally {
+      setup.renderer.destroy();
+      for (const d of stub.disposers) await d();
+    }
+  }
+});
+
+test("B6: a missing or failing visibility probe shows cost and never wipes usage", async () => {
+  for (const variant of ["throws", "missing"]) {
+    const stub = makeKiloStubApi();
+    if (variant === "throws") {
+      stub.control.visibility = "throws";
+    } else {
+      stub.api.client.session = undefined;
+    }
+    const { setup } = await mountIntegratedPanelKilo(stub);
+    try {
+      await setup.waitForFrame((f) => f.includes("$0.50"));
+      assert.ok(frameHas(setup, "mimo-v2.6-pro"), `${variant}: usage intact beside the failed probe`);
+    } finally {
+      setup.renderer.destroy();
+      for (const d of stub.disposers) await d();
+    }
+  }
+});
+
+test("B6: restricted applies even when the usage beside it is stale", async () => {
+  const stub = makeKiloStubApi();
+  const { setup } = await mountIntegratedPanelKilo(stub);
+  try {
+    await setup.waitForFrame((f) => f.includes("$0.50"));
+    stub.control.usage = "fail";
+    stub.control.visibility = { status: "restricted" };
+    fireStepFinish(stub);
+    await setup.waitForFrame((f) => f.includes("mimo-v2.6-pro") && !f.includes("$0.50"));
+    const frame = setup.captureCharFrame();
+    assert.ok(frame.includes("Input"), "stale usage still renders");
+    assert.equal(frame.includes("Cost"), false, "but cost is hidden by the fresh visibility answer");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
   }
 });
