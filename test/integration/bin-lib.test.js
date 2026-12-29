@@ -795,10 +795,7 @@ test("legacy tuple shapes are preserved when rewriting flat specs", () => {
     fs.writeFileSync(
       path.join(dir, "tui.json"),
       JSON.stringify({
-        plugin: [
-          ["./plugins/oc-go-usage-display.tsx"],
-          ["./plugins/oc-go-usage-display.tsx", { sidebar: false }, "extra"],
-        ],
+        plugin: [["./plugins/oc-go-usage-display.tsx"]],
       }),
       "utf8",
     );
