@@ -410,6 +410,11 @@ export function readJsonFile(filePath) {
   return { found: true, value: parseJsonTolerant(raw, filePath) };
 }
 
+export function createTempFile(tempPath, content, { replacesExisting }) {
+  const mode = replacesExisting ? 0o600 : 0o666;
+  fs.writeFileSync(tempPath, content, { encoding: "utf8", flag: "wx", mode });
+}
+
 export function writeTextAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   let target = filePath;
@@ -440,7 +445,7 @@ export function writeTextAtomic(filePath, content) {
   fs.mkdirSync(dir, { recursive: true });
   const tempPath = path.join(dir, `.${path.basename(target)}.tmp-${process.pid}-${randomUUID()}`);
   try {
-    fs.writeFileSync(tempPath, content, "utf8");
+    createTempFile(tempPath, content, { replacesExisting: mode !== null });
     if (mode !== null) fs.chmodSync(tempPath, mode & 0o7777);
     fs.renameSync(tempPath, target);
   } catch (error) {

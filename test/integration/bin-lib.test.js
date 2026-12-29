@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import {
   checkHostInstall,
   cliErrorMessage,
+  createTempFile,
   describeHostInstall,
   ensureServerEntry,
   ensureTuiEntry,
@@ -512,6 +513,24 @@ test("parseJsonTolerant accepts trailing commas without touching string contents
     plugin: ["a,]", "b"],
   });
   assert.deepEqual(parseJsonTolerant('\uFEFF{"plugin": []}', "x.json"), { plugin: [] });
+});
+
+test("createTempFile keeps the copy of an existing config private and never reuses a path", () => {
+  withTempDir((dir) => {
+    const modeOf = (file) => fs.statSync(file).mode & 0o777;
+    const replacement = path.join(dir, "replacement");
+    createTempFile(replacement, "secret", { replacesExisting: true });
+    assert.equal(modeOf(replacement), 0o600);
+
+    const ordinary = path.join(dir, "ordinary");
+    fs.writeFileSync(ordinary, "");
+    const fresh = path.join(dir, "fresh");
+    createTempFile(fresh, "new", { replacesExisting: false });
+    assert.equal(modeOf(fresh), modeOf(ordinary));
+
+    assert.throws(() => createTempFile(replacement, "again", { replacesExisting: true }), /EEXIST/);
+    assert.equal(fs.readFileSync(replacement, "utf8"), "secret");
+  });
 });
 
 test("ensureServerEntry preserves comments, CRLF, trailing commas, mode, and a symlinked file", () => {
