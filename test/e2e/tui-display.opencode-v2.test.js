@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { findOpencodeV2Binary, startOpencodeV2Server } from "../helpers/opencode-v2.js";
 import { makeConfigDir } from "../helpers/tmp.js";
 import { hasTmux, makeTuiEnv, TuiSession } from "../helpers/tui.js";
+import * as fakeProvider from "../helpers/fake-provider.js";
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BINARY = findOpencodeV2Binary();
@@ -66,12 +67,12 @@ async function waitForPainted(session, matcher, { timeoutMs = 180000 } = {}) {
   return null;
 }
 
-function writeHostConfig(configDir) {
+function writeHostConfig(configDir, { provider, model } = {}) {
   const filePath = path.join(configDir, "opencode.jsonc");
   const existing = fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, "utf8")) : {};
   const config = {
     ...existing,
-    provider: {
+    provider: provider ?? {
       "opencode-go": {
         npm: "@ai-sdk/openai-compatible",
         name: "OpenCode Go",
@@ -79,7 +80,7 @@ function writeHostConfig(configDir) {
         models: { test: { name: "Go Test" } },
       },
     },
-    model: "opencode-go/test",
+    model: model ?? "opencode-go/test",
   };
   fs.writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`);
 }
@@ -212,4 +213,88 @@ test("opencode-v2 TUI paints the sidebar again after the usage tick remounts it"
   assert.ok(after, `sidebar disappeared after a usage tick\n--- last pane ---\n${session.capture()}`);
   assert.equal((after.match(/Go Usage/g) ?? []).length, 1, "the remount must leave exactly one sidebar block");
   assert.match(after, MOCK_STATUSLINE, "statusline must survive the remount");
+});
+
+test("opencode-v2 TUI shows real model usage for a session with completed turns", { skip: SKIP, timeout: 900000 }, async (t) => {
+  const usageByModel = {
+    "alpha-heavy": { prompt_tokens: 1_420_000, completion_tokens: 88_000, total_tokens: 1_508_000 },
+    "beta-light": { prompt_tokens: 610_000, completion_tokens: 41_000, total_tokens: 651_000 },
+  };
+  const tmp = makeConfigDir();
+  t.after(() => tmp.cleanup());
+  const fake = await fakeProvider.startFakeChatProvider({ usageByModel });
+  t.after(async () => fake.stop());
+
+  const env = makeTuiEnv({ root: tmp.root, live: false, host: "opencode" });
+  const install = spawnSync(
+    process.execPath,
+    [
+      path.join(REPO_DIR, "bin", "oc-go-usage-display-init.js"),
+      "--target", "opencode-v2",
+      "--repo", REPO_DIR,
+      "--config-dir", tmp.configDir,
+      "--copy",
+    ],
+    { encoding: "utf8", env },
+  );
+  assert.equal(install.status, 0, `init failed:\n${install.stderr}`);
+
+  const heavy = "opencode-go/alpha-heavy";
+  const light = "opencode-go/beta-light";
+  writeHostConfig(tmp.configDir, { provider: fake.configFor("opencode-go"), model: heavy });
+
+  const promptEnv = { ...env };
+  delete promptEnv.OPENCODE_DISABLE_DEFAULT_PLUGINS;
+  delete promptEnv.OPENCODE_DISABLE_MODELS_FETCH;
+  const first = await fakeProvider.runHeadlessPrompt({
+    binary: BINARY,
+    env: promptEnv,
+    cwd: REPO_DIR,
+    message: "usage display probe",
+    model: heavy,
+    timeoutMs: 300000,
+  });
+  const second = await fakeProvider.runHeadlessPrompt({
+    binary: BINARY,
+    env: promptEnv,
+    cwd: REPO_DIR,
+    message: "and once more",
+    model: light,
+    sessionId: first.sessionId,
+    timeoutMs: 300000,
+  });
+  assert.equal(second.sessionId, first.sessionId, "both turns must land in one session");
+  for (const model of ["alpha-heavy", "beta-light"]) {
+    const calls = fake.requests.filter((request) => request.model === model).length;
+    assert.ok(
+      calls > 0,
+      `the host must have called the fake provider for ${model} (requests: ${JSON.stringify(fake.requests)})\n` +
+        `--- opencode-v2 run output ---\n${first.output.slice(-1200)}`,
+    );
+  }
+
+  const session = new TuiSession({
+    binary: BINARY,
+    args: ["--standalone", "--session", first.sessionId],
+    env,
+    cwd: REPO_DIR,
+    label: "tui-v2-models",
+  });
+  t.after(() => session.stop());
+  session.start();
+
+  const screen = await waitForPainted(
+    session,
+    (pane) => MOCK_SIDEBAR.test(pane) && /alpha[^\n]*?beta|beta[^\n]*?alpha/.test(pane),
+  );
+  assert.ok(screen, `v2 TUI did not render model usage for the completed session\n--- last pane ---\n${session.capture()}`);
+
+  assert.doesNotMatch(screen, /No model usage yet/, "a session with completed turns must not read as empty");
+  const mix = /alpha[^\n]*?(\d+)%[^\n]*?beta[^\n]*?(\d+)%/.exec(screen);
+  assert.ok(mix, "the collapsed mix line must name both models with their share");
+  const heavyShare = Number(mix[1]);
+  const lightShare = Number(mix[2]);
+  assert.ok(heavyShare > lightShare, `the heavier model must rank first (${heavyShare}% vs ${lightShare}%)`);
+  assert.ok(lightShare > 0, "a model with tokens must not read as 0%");
+  assert.ok(heavyShare < 100, "the other model's tokens must be counted too");
 });
