@@ -128,12 +128,36 @@ gh auth status >/dev/null 2>&1 || {
   exit 1
 }
 
+# `realpath -m` is GNU-only: BusyBox and BSD/macOS ship a realpath without it, so
+# the fallback keys on the call failing, not on the command being absent. It
+# resolves symlinks in whatever part of the path exists, as `-m` does.
 resolve_abs() {
-  if command -v realpath >/dev/null 2>&1; then
-    realpath -m "$1"
-  else
-    node -e 'console.log(require("node:path").resolve(process.argv[1]))' "$1"
+  local resolved
+  # Captured, not streamed: BusyBox takes `-m` for a file, prints the real one
+  # and only then fails.
+  if resolved="$(realpath -m "$1" 2>/dev/null)"; then
+    printf '%s\n' "$resolved"
+    return
   fi
+  # Through the environment, because `node` may be bun, whose `-e` numbers its
+  # arguments differently.
+  RESOLVE_ABS_PATH="$1" node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    let head = path.resolve(process.env.RESOLVE_ABS_PATH);
+    const tail = [];
+    for (;;) {
+      try {
+        console.log(path.join(fs.realpathSync(head), ...tail));
+        break;
+      } catch (error) {
+        const parent = path.dirname(head);
+        if (parent === head) throw error;
+        tail.unshift(path.basename(head));
+        head = parent;
+      }
+    }
+  '
 }
 
 # Last line of defense for --clean/--force: never `rm -rf` a shared or
