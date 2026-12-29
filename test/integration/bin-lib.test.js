@@ -958,3 +958,24 @@ test("status targets from --config-dir are not forced", () => {
   assert.deepEqual(resolveStatusTargets(["--target", "opencode"]), ["opencode"]);
   assert.deepEqual(resolveStatusTargets(["--target", "all"]), ["opencode", "kilo", "opencode-v2"]);
 });
+
+test("a record-form tui.json entry keeps its form, extra fields and options", () => {
+  const tmp = makeTempDir();
+  try {
+    const file = path.join(tmp.dir, "tui.json");
+    const spec = path.join(tmp.dir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.tsx");
+    const entry = { package: spec, options: { sidebar: false, statusline: true, custom: 7 }, extraField: 1 };
+    fs.writeFileSync(file, JSON.stringify({ plugin: [entry] }));
+
+    assert.equal(ensureTuiEntry(tmp.dir, {}).changed, false, "a plain ensure has nothing to change");
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")).plugin, [entry]);
+
+    ensureTuiEntry(tmp.dir, { statusline: false });
+    const [updated, ...rest] = JSON.parse(fs.readFileSync(file, "utf8")).plugin;
+    assert.deepStrictEqual(rest, [], "no second entry");
+    assert.deepStrictEqual(updated.options, { sidebar: false, statusline: false, custom: 7 });
+    assert.equal(updated.extraField, 1);
+  } finally {
+    tmp.cleanup();
+  }
+});

@@ -103,3 +103,19 @@ test("the editor rejects comma errors and duplicate target keys without producin
   const unrelated = editTopLevelArrayText('{"a":1,"a":2,"plugin":["x"]}', "plugin", "ok.jsonc", (v) => [...v, "y"]);
   assert.deepEqual(parseJsonc(unrelated.text, "ok.jsonc").plugin, ["x", "y"]);
 });
+
+test("replacing neighbouring entries keeps the comments between them", () => {
+  const text = '{\n  "plugin": [\n    "a", // first\n    "b", /* mid */ "c", // last\n    "keep",\n  ],\n}\n';
+  for (const next of [
+    ["x", "y", "z", "keep"],
+    ["x", "keep"],
+    ["x", "y", "z", "w", "keep"],
+    ["x", ["y", { sidebar: false }], "keep"],
+  ]) {
+    const result = editTopLevelArrayText(text, "plugin", "config.jsonc", () => next);
+    assert.deepStrictEqual(parseJsonc(result.text, "config.jsonc").plugin, next);
+    for (const comment of ["// first", "/* mid */", "// last"]) {
+      assert.ok(result.text.includes(comment), `${comment} lost for ${JSON.stringify(next)}:\n${result.text}`);
+    }
+  }
+});

@@ -1006,7 +1006,10 @@ export function ensureTuiEntry(
       }
       const sidebarFinal = sidebar ?? normalized.sidebar ?? true;
       const statuslineFinal = statusline ?? normalized.statusline ?? true;
-      const matches = useObjectForm
+      // The entry keeps the form the user wrote: a record stays a record even in
+      // tui.json, so none of its other fields or options are lost.
+      const keepRecord = useObjectForm || isRecord(entry);
+      const matches = keepRecord
         ? isRecord(entry) &&
           isRecord(entry.options) &&
           entry.options.sidebar === sidebarFinal &&
@@ -1016,7 +1019,7 @@ export function ensureTuiEntry(
           entry[1].sidebar === sidebarFinal &&
           entry[1].statusline === statuslineFinal;
       if (matches) return entry;
-      if (useObjectForm) {
+      if (keepRecord) {
         const existingOptions = isRecord(entry) && isRecord(entry.options) ? entry.options : {};
         return {
           ...(isRecord(entry) ? entry : {}),

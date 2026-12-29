@@ -351,11 +351,24 @@ export function editTopLevelArrayText(text, key, filePath, updater) {
     if (oldSlice.length === 0 && newSlice.length === 0) continue;
     const joined = newSlice.map((value) => serialized(value)).join(", ");
     if (oldSlice.length > 0 && newSlice.length > 0) {
-      edits.push({
-        start: elements[oldSlice[0]].start,
-        end: elements[oldSlice[oldSlice.length - 1]].end,
-        replacement: joined,
-      });
+      // Replace entry by entry, never the whole span: the text between two
+      // replaced entries can hold the user's comments.
+      const paired = Math.min(oldSlice.length, newSlice.length);
+      for (let k = 0; k < paired; k++) {
+        const element = elements[oldSlice[k]];
+        const values = k === paired - 1 ? newSlice.slice(k) : [newSlice[k]];
+        edits.push({
+          start: element.start,
+          end: element.end,
+          replacement: values.map((value) => serialized(value)).join(", "),
+        });
+      }
+      for (let k = paired; k < oldSlice.length; k++) {
+        const element = elements[oldSlice[k]];
+        const comma = located.sanitized.indexOf(",", elements[oldSlice[k] - 1].end);
+        edits.push({ start: comma, end: comma + 1, replacement: "" });
+        edits.push({ start: element.start, end: element.end, replacement: "" });
+      }
     } else if (oldSlice.length > 0) {
       const commaBetween = (from, to) => {
         const at = located.sanitized.indexOf(",", from);
