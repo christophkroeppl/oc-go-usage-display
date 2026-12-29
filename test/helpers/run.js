@@ -28,6 +28,7 @@ const HERMETIC_KEYS = [
   "XDG_STATE_HOME",
   "XDG_CACHE_HOME",
   "OPENCODE_CONFIG_DIR",
+  "KILO_CONFIG_DIR",
 ];
 
 // Secret-bearing vars are removed so an ambient developer shell can never leak
@@ -59,12 +60,7 @@ const SECRET_KEYS = [
 // Non-secret vars that silently change plugin behavior (surface selection).
 // Stripped from the inherited env so a TUI integration test gets the defaults
 // unless it opts in via an explicit `overrides` value.
-const BEHAVIOR_KEYS = hostScopedKeys([
-  "DISPLAY",
-  "SIDEBAR",
-  "STATUSLINE",
-  "SIDEBAR_MODE",
-]);
+const BEHAVIOR_KEYS = hostScopedKeys(["DISPLAY", "SIDEBAR", "STATUSLINE", "SIDEBAR_MODE"]);
 
 // Vars that override opencode's own config/database/permission resolution.
 // An inherited value can redirect a child at the real host config, disable the
@@ -96,18 +92,23 @@ export function isolatedEnv(root, overrides = {}, { allowSecrets = [] } = {}) {
   // Strip inherited behavior toggles before appending explicit overrides: a
   // caller that wants to exercise a toggle passes it in `overrides`.
   for (const key of BEHAVIOR_KEYS) delete env[key];
-  Object.assign(env, {
-    HOME: path.join(root, "home"),
-    XDG_CONFIG_HOME: path.join(root, "xdg-config"),
-    XDG_DATA_HOME: path.join(root, "xdg-data"),
-    XDG_STATE_HOME: path.join(root, "xdg-state"),
-    XDG_CACHE_HOME: path.join(root, "xdg-cache"),
-    OPENCODE_CONFIG_DIR: path.join(root, "config"),
-    // Both hosts are mocked: a child may be either binary, and each entry only
-    // reads its own prefix.
-    OPENCODE_OC_GO_MOCK: "1",
-    KILO_OC_GO_MOCK: "1",
-  }, overrides);
+  Object.assign(
+    env,
+    {
+      HOME: path.join(root, "home"),
+      XDG_CONFIG_HOME: path.join(root, "xdg-config"),
+      XDG_DATA_HOME: path.join(root, "xdg-data"),
+      XDG_STATE_HOME: path.join(root, "xdg-state"),
+      XDG_CACHE_HOME: path.join(root, "xdg-cache"),
+      OPENCODE_CONFIG_DIR: path.join(root, "config"),
+      KILO_CONFIG_DIR: path.join(root, "kilo-config"),
+      // Both hosts are mocked: a child may be either binary, and each entry only
+      // reads its own prefix.
+      OPENCODE_OC_GO_MOCK: "1",
+      KILO_OC_GO_MOCK: "1",
+    },
+    overrides,
+  );
   for (const key of SECRET_KEYS) {
     if (!allowSecrets.includes(key)) delete env[key];
   }
@@ -178,3 +179,24 @@ export function runOnPty(command, args, { root, cwd, env = {}, input = "", timeo
   };
 }
 
+export function bunPathStub(root) {
+  const which = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8" });
+  const realBun = (which.stdout ?? "").trim();
+  if (which.status !== 0 || realBun.length === 0) return null;
+  const stubDir = path.join(root, "bun-stub-bin");
+  fs.mkdirSync(stubDir, { recursive: true });
+  const lines = ["#!/bin/sh"];
+  const derivedHome = realBun.match(/^(\/(?:home|Users)\/[^/]+)\//)?.[1];
+  lines.push(`export HOME=${shQuote(derivedHome ?? process.env.HOME ?? "")}`);
+  lines.push("unset XDG_DATA_HOME");
+  lines.push("unset XDG_CACHE_HOME");
+  lines.push(`exec ${shQuote(realBun)} "$@"`);
+  fs.writeFileSync(path.join(stubDir, "bun"), `${lines.join("\n")}\n`, { mode: 0o755 });
+  return stubDir;
+}
+
+export function pathWithBunStub(root) {
+  const stubDir = bunPathStub(root);
+  if (stubDir === null) return process.env.PATH ?? "";
+  return `${stubDir}:${process.env.PATH ?? ""}`;
+}

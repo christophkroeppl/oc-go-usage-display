@@ -41,6 +41,7 @@ const PURE_HELPERS = new Set([
   "../helpers/ladder.js",
   "../helpers/sidebar-matrix.js",
   "../../bin/cli-core.js",
+  "../../bin/jsonc.js",
 ]);
 
 const FORBIDDEN_PATTERNS = [

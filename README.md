@@ -73,8 +73,10 @@ dir it shares with opencode v1:
 ```
 
 v2 discovers `<config>/plugins/` on its own, but a headless `serve` only loads
-what it is told, so the installer also names the package directory in
-`opencode.jsonc` `plugins`. The path is absolute, like Kilo's, because v2
+what it is told, so the installer also names the package directory in the
+existing server config's `plugins` (`opencode.jsonc`, or `opencode.json` when
+that is the only one present; a fresh install creates `opencode.jsonc`). The
+path is absolute, like Kilo's, because v2
 resolves a relative spec as a package name rather than against its config dir.
 Both halves live in one directory because v2 resolves `server`/`tui` entrypoints
 from a package directory; a flat `.tsx` in `plugins/` is ignored silently, and a
@@ -117,7 +119,8 @@ After `bun add` the names below are on PATH; from a checkout use
 | `oc-go-usage-display-update` | re-install + `git pull --ff-only` when a remote exists |
 
 Flags: `--config-dir <path>` (opencode and opencode-v2; default
-`$OPENCODE_CONFIG_DIR` or `~/.config/opencode`), `--kilo-config-dir <path>`
+`$OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`),
+`--kilo-config-dir <path>`
 (default `$KILO_CONFIG_DIR` or `~/.config/kilo`), `--target`, `--repo <path>`,
 `--copy`/`--symlink`, `--sidebar=0/1`, `--statusline=0/1` (opencode v1 only;
 v2's discovered package takes no options), `--json` (show), `--help` (every
@@ -371,7 +374,7 @@ hermetic and needs no secret at all.
 | Workflow | Trigger | Jobs |
 | -------- | ------- | ---- |
 | `test.yml` | push, PR, weekly (Mon 06:00 UTC) | `unit` always; `container-e2e` (Docker gate) only on `main` pushes, the schedule, and non-draft PRs |
-| `bump-deps.yml` | weekly (Mon 12:30 UTC), manual | `bun update` within the declared ranges, the Dockerfile host pins moved with the SDKs, the Docker gate on the bumped tree, then the commit — nothing is committed unless the gate is green |
+| `bump-deps.yml` | weekly (Mon 12:30 UTC), every `develop` push, manual | `bun update` within the declared ranges, the Dockerfile host pins moved with the SDKs, the Docker gate on the bumped tree, then the commit — nothing is committed unless the gate is green |
 | `dev-build.yml` | push to `develop` | `dev-tgz` artifact (90 days), used by `install-dev.sh` |
 | `publish.yml` | push to `main` | gate -> release-please Release PR -> OIDC provenance publish; the release carries the tarball, all six plugin bundles and `SHA256SUMS`, and the registry tarball is re-verified after publish |
 

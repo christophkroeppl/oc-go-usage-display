@@ -18,8 +18,10 @@ import {
   linkModeFromArgv,
   linkPluginFiles,
   parseOptionalToggle,
+  planToggles,
+  preflightConfigs,
   repoDirFromArgv,
-  selectTargets,
+  selectTargetInfo,
 } from "./lib.js";
 
 function hasRemote(repoDir) {
@@ -46,33 +48,53 @@ try {
   const mode = linkModeFromArgv(argv);
   const sidebar = parseOptionalToggle(argv, "--sidebar");
   const statusline = parseOptionalToggle(argv, "--statusline");
-  const targets = selectTargets(argv);
-  if (targets.includes("kilo") && (sidebar !== null || statusline !== null)) {
-    fail("--sidebar/--statusline do not apply to kilo (its tui.json rejects those options)");
-  }
+  const selection = await selectTargetInfo(argv);
+  const targets = selection.targets;
+  const toggles = planToggles(targets, selection.explicit, { sidebar, statusline });
+  const hosts = targets.map((host) => ({ host, configDir: hostDirFromArgv(host, argv) }));
+  preflightConfigs(hosts);
+  if (toggles.note !== null) console.log(toggles.note);
 
   if (!fs.existsSync(path.join(repoDir, ".git"))) fail(`not a git repo: ${repoDir}`);
 
+  let pulled = false;
   if (hasRemote(repoDir)) {
-    if (!isClean(repoDir)) fail(`repo has local changes; commit or stash before updating: ${repoDir}`);
+    if (!isClean(repoDir))
+      fail(`repo has local changes; commit or stash before updating: ${repoDir}`);
     execFileSync("git", ["-C", repoDir, "pull", "--ff-only"], { stdio: "inherit" });
+    pulled = true;
   } else {
     console.log("no remote configured; re-linking local files (no fetch)");
   }
 
+  if (pulled) {
+    try {
+      execFileSync("bun", ["run", "build"], { cwd: repoDir, stdio: "inherit" });
+    } catch {
+      fail(
+        `git pull succeeded but bun run build failed in ${repoDir}; not linking the updated plugin`,
+      );
+    }
+  }
+
   console.log(`updated from ${repoDir} (${mode})`);
-  for (const host of targets) {
-    const configDir = hostDirFromArgv(host, argv);
+  for (const { host, configDir } of hosts) {
     linkPluginFiles(repoDir, configDir, mode, host);
     const server = ensureServerEntry(configDir, { host });
-    const tui = ensureTuiEntry(configDir, { sidebar, statusline, host });
+    const tui = ensureTuiEntry(configDir, {
+      sidebar: toggles.sidebarFor(host),
+      statusline: toggles.statuslineFor(host),
+      host,
+    });
 
     console.log(`${host}: ${configDir}`);
     console.log(`${host} server entry: ${server.present ? "present" : "missing"}`);
     if (host === "kilo") {
       console.log(`kilo tui entry: ${tui.entry ? "present" : "missing"}`);
     } else if (server.discovered) {
-      console.log(`tui entry: ${tui.entry ? "present" : "missing"} (discovered package, no toggles)`);
+      console.log(
+        `tui entry: ${tui.entry ? "present" : "missing"} (discovered package, no toggles)`,
+      );
     } else {
       console.log(`tui toggles: sidebar=${tui.sidebar} statusline=${tui.statusline}`);
     }

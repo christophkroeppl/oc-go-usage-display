@@ -5,7 +5,8 @@
 // tree moves), then registers the server + TUI config entries (toggles
 // preserved for opencode).
 //
-// Targets: --target opencode|kilo|all, or --config-dir / --kilo-config-dir.
+// Targets: --target opencode|opencode-v2|kilo|all, or --config-dir /
+// --kilo-config-dir (--config-dir alone selects opencode and opencode-v2).
 // Without an explicit target:
 //   - stdin+stdout are TTYs: ALWAYS ask, even when only one host is detected.
 //     Both hosts are listed; a host whose binary is not on PATH is struck
@@ -27,14 +28,15 @@ import {
   ensureServerEntry,
   ensureTuiEntry,
   exitWithError,
-  fail,
   guardArgs,
   hostDirFromArgv,
   linkModeFromArgv,
   linkPluginFiles,
   parseOptionalToggle,
+  planToggles,
+  preflightConfigs,
   repoDirFromArgv,
-  selectTargets,
+  selectTargetInfo,
 } from "./lib.js";
 
 try {
@@ -43,24 +45,33 @@ try {
   const mode = linkModeFromArgv(argv);
   const sidebar = parseOptionalToggle(argv, "--sidebar");
   const statusline = parseOptionalToggle(argv, "--statusline");
-  const targets = selectTargets(argv);
-  if (targets.includes("kilo") && (sidebar !== null || statusline !== null)) {
-    fail("--sidebar/--statusline do not apply to kilo (its tui.json rejects those options)");
-  }
+  const selection = await selectTargetInfo(argv);
+  const targets = selection.targets;
+  const toggles = planToggles(targets, selection.explicit, { sidebar, statusline });
+  const hosts = targets.map((host) => ({ host, configDir: hostDirFromArgv(host, argv) }));
+  preflightConfigs(hosts);
+  if (toggles.note !== null) console.log(toggles.note);
 
   console.log(`installed from ${repoDir} (${mode})`);
-  for (const host of targets) {
-    const configDir = hostDirFromArgv(host, argv);
+  for (const { host, configDir } of hosts) {
     linkPluginFiles(repoDir, configDir, mode, host);
     const server = ensureServerEntry(configDir, { host });
-    const tui = ensureTuiEntry(configDir, { sidebar, statusline, host });
+    const tui = ensureTuiEntry(configDir, {
+      sidebar: toggles.sidebarFor(host),
+      statusline: toggles.statuslineFor(host),
+      host,
+    });
 
     console.log(`${host}: ${configDir}`);
     console.log(`${host} server entry: ${server.present ? "present" : "missing"}`);
     if (host === "kilo") {
-      console.log(`kilo tui entry: ${tui.entry ? "present" : "missing"} (no toggles: kilo rejects sidebar/statusline)`);
+      console.log(
+        `kilo tui entry: ${tui.entry ? "present" : "missing"} (no toggles: kilo rejects sidebar/statusline)`,
+      );
     } else if (server.discovered) {
-      console.log(`tui entry: ${tui.entry ? "present" : "missing"} (discovered package, no toggles)`);
+      console.log(
+        `tui entry: ${tui.entry ? "present" : "missing"} (discovered package, no toggles)`,
+      );
     } else {
       console.log(`tui toggles: sidebar=${tui.sidebar} statusline=${tui.statusline}`);
     }
