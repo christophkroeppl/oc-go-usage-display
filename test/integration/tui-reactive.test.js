@@ -238,12 +238,25 @@ test("ownership: a panel the user turned off themselves is never switched back o
   assert.deepStrictEqual(stub.events, [`kv:${RETIRED_KEY}=true`, "deactivate"]);
 });
 
-test("ownership migration: no flag + panel off is an older version's retirement, treat as ours", async () => {
+test("ownership migration (integrated): no flag + panel off is an older version's retirement, treat as ours", async () => {
   const stub = makePanelStub({ enabled: false, flag: undefined });
-  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true);
-  assert.equal(nowEnabled, true, "absent flag + off panel: restore, do not strand the user");
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true, { absentFlagIsOurs: true });
+  assert.equal(nowEnabled, true, "integrated migration reading: restore, do not strand the user");
   assert.equal(stub.state.enabled, true);
   assert.equal(stub.kv.get(RETIRED_KEY), false);
+});
+
+test("ownership migration (standalone): no flag + panel off is the user's choice, recorded false and left off", async () => {
+  const stub = makePanelStub({ enabled: false, flag: undefined });
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true, { absentFlagIsOurs: false });
+  assert.equal(nowEnabled, false, "standalone migration reading: older versions re-enabled the panel there, so off+absent was never ours");
+  assert.equal(stub.state.enabled, false, "the panel stays off");
+  assert.equal(stub.kv.get(RETIRED_KEY), false, "and the choice is recorded as the user's");
+
+  const stubOff = makePanelStub({ enabled: false, flag: undefined });
+  await syncHostPanelOwnership(stubOff.api, PANEL_ID, false, { absentFlagIsOurs: false });
+  assert.equal(stubOff.kv.get(RETIRED_KEY), false, "wanting off in standalone records false too, never an adoption");
+  assert.deepStrictEqual(stubOff.events, [`kv:${RETIRED_KEY}=false`]);
 });
 
 test("ownership migration: no flag + panel on writes false and switches nothing", async () => {
@@ -253,9 +266,9 @@ test("ownership migration: no flag + panel on writes false and switches nothing"
   assert.deepStrictEqual(stub.events, [`kv:${RETIRED_KEY}=false`], "panel already on: just record that nobody retired it");
 });
 
-test("ownership migration: no flag + panel off + wanting off adopts the claim without switching", async () => {
+test("ownership migration (integrated): no flag + panel off + wanting off adopts the claim without switching", async () => {
   const stub = makePanelStub({ enabled: false, flag: undefined });
-  await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  await syncHostPanelOwnership(stub.api, PANEL_ID, false, { absentFlagIsOurs: true });
   assert.equal(stub.kv.get(RETIRED_KEY), true, "adopted, so a later want-on restores it");
   assert.deepStrictEqual(stub.events, [`kv:${RETIRED_KEY}=true`]);
 });
@@ -313,7 +326,8 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
   // Mutable host behaviour the panel tests flip between refetches:
   // `usage: "ok" | "fail" | (sessionID) => Promise<result>`,
   // `visibility: {status} | "throws" | "missing"`.
-  const control = { usage: "ok", visibility: { status: "visible" }, usageBySession: null };
+  const control = { usage: "ok", visibility: { status: "visible" }, usageBySession: null, visibilityBySession: null };
+  const keymapLayers = [];
   const api = {
     kv: {
       get(key, fallback) {
@@ -330,7 +344,8 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
       },
     },
     keymap: {
-      registerLayer() {
+      registerLayer(layer) {
+        keymapLayers.push(layer);
         return () => {};
       },
     },
@@ -382,9 +397,14 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
         },
       },
       session: {
-        async visibility() {
+        async visibility(parameters) {
+          if (control.visibilityBySession !== null) {
+            const produce = control.visibilityBySession[parameters.sessionID];
+            if (produce !== undefined) return produce(parameters.sessionID);
+          }
           if (control.visibility === "throws") throw new Error("visibility unavailable");
           if (control.visibility === "missing") return undefined;
+          if (control.visibility === "error-result") return { data: undefined, error: { message: "boom" } };
           return { data: control.visibility, error: undefined };
         },
       },
@@ -398,7 +418,8 @@ function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
       },
     },
   };
-  return { api, kv, state, slotRegistrations, disposers, logs, eventHandlers, control };
+  const allCommands = () => keymapLayers.flatMap((layer) => layer.commands ?? []);
+  return { api, kv, state, slotRegistrations, disposers, logs, eventHandlers, control, keymapLayers, allCommands };
 }
 
 const settle = async () => {
@@ -661,18 +682,32 @@ test("B6: cost shows when visibility is visible, hides header, row and cells whe
   }
 });
 
-test("B6: a missing or failing visibility probe shows cost and never wipes usage", async () => {
-  for (const variant of ["throws", "missing"]) {
+test("B6: a truly absent visibility endpoint shows cost; a failing probe hides it (Kilo shows cost only on visible)", async () => {
+  // Truly absent: no session.visibility method on this host at all.
+  {
     const stub = makeKiloStubApi();
-    if (variant === "throws") {
-      stub.control.visibility = "throws";
-    } else {
-      stub.api.client.session = undefined;
-    }
+    stub.api.client.session = undefined;
     const { setup } = await mountIntegratedPanelKilo(stub);
     try {
       await setup.waitForFrame((f) => f.includes("$0.50"));
-      assert.ok(frameHas(setup, "mimo-v2.6-pro"), `${variant}: usage intact beside the failed probe`);
+      assert.ok(frameHas(setup, "mimo-v2.6-pro"), "absent endpoint: usage intact and cost shown without a probe");
+    } finally {
+      setup.renderer.destroy();
+      for (const d of stub.disposers) await d();
+    }
+  }
+  // Endpoint exists but fails/misanswers: unknown means hidden, usage untouched.
+  for (const variant of ["throws", "error-result"]) {
+    const stub = makeKiloStubApi();
+    stub.control.visibility = variant;
+    const { setup } = await mountIntegratedPanelKilo(stub);
+    try {
+      await setup.waitForFrame((f) => f.includes("mimo-v2.6-pro") && f.includes("Input"));
+      await setup.waitForVisualIdle();
+      const frame = setup.captureCharFrame();
+      assert.equal(frame.includes("$0.50"), false, `${variant}: cost hidden on a failed first probe`);
+      assert.equal(frame.includes("Cost"), false, `${variant}: no Cost row or header either`);
+      assert.ok(frame.includes("Input"), `${variant}: usage itself is never wiped by the probe`);
     } finally {
       setup.renderer.destroy();
       for (const d of stub.disposers) await d();
@@ -763,18 +798,90 @@ test("B5: a live theme change repaints leaves, preserves fold state, and keeps h
   }
 });
 
-test("B6: restricted applies even when the usage beside it is stale", async () => {
+test("B6: a deferred visibility probe never shows cost, and a late answer for the old session is dropped", async () => {
   const stub = makeKiloStubApi();
-  const { setup } = await mountIntegratedPanelKilo(stub);
+  let resolveSesOne;
+  const sesOneProbe = new Promise((resolve) => {
+    resolveSesOne = resolve;
+  });
+  stub.control.visibilityBySession = {
+    ses_one: () => sesOneProbe,
+    ses_two: async () => ({ data: { status: "visible" }, error: undefined }),
+  };
+  await kiloEntry.default.tui(stub.api, { sidebar: true, statusline: true, sidebar_mode: "integrated" });
+  const registration = stub.slotRegistrations.find((r) => "sidebar_content" in r.slots);
+  const slot = registration.slots.sidebar_content;
+  const theme = makeFakeTheme(kiloEntry.RGBA);
+  const [sessionId, setSessionId] = kiloEntry.createSignal("ses_one");
+  const setup = await kiloEntry.testRender(
+    () =>
+      kiloEntry.jsx("box", {
+        flexDirection: "column",
+        children: kiloEntry.reactiveChild(() => slot({ theme }, { session_id: sessionId() })),
+      }),
+    { width: 72, height: 30 },
+  );
+  setup.renderer.start();
+  await setup.renderOnce();
+  try {
+    await setup.waitForFrame((f) => f.includes("mimo-v2.6-pro") && f.includes("Input"));
+    await setup.waitForVisualIdle();
+    assert.equal(frameHas(setup, "$0.50"), false, "unknown visibility (probe still in flight) means hidden -- no flash of dollars");
+    assert.equal(frameHas(setup, "Cost"), false, "and no Cost header while unknown");
+
+    setSessionId("ses_two");
+    await setup.waitForFrame((f) => f.includes("$0.50"));
+
+    resolveSesOne({ data: { status: "restricted" }, error: undefined });
+    await new Promise((r) => setTimeout(r, 150));
+    await setup.waitForVisualIdle();
+    assert.ok(frameHas(setup, "$0.50"), "the late ses_one answer was dropped by the session guard, ses_two's visible stands");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
+  }
+});
+
+test("B6: restricted applies even when the usage beside it is stale (on the slow probe cadence, not step-finish)", async () => {
+  const stub = makeKiloStubApi();
+  // Capture the panel's slow visibility interval (30s) so the test can fire
+  // the next scheduled probe without waiting for it.
+  const realSetInterval = globalThis.setInterval;
+  const captured = [];
+  globalThis.setInterval = (fn, ms, ...args) => {
+    captured.push({ fn: () => fn(...args), ms });
+    return realSetInterval(fn, ms, ...args);
+  };
+  let setup;
+  try {
+    ({ setup } = await mountIntegratedPanelKilo(stub));
+  } finally {
+    globalThis.setInterval = realSetInterval;
+  }
   try {
     await setup.waitForFrame((f) => f.includes("$0.50"));
     stub.control.usage = "fail";
     stub.control.visibility = { status: "restricted" };
     fireStepFinish(stub);
+    await new Promise((r) => setTimeout(r, 150));
+    await setup.waitForVisualIdle();
+    assert.ok(frameHas(setup, "$0.50"), "step-finish does not re-probe visibility: cost still shown from the last answer");
+
+    const probeTick = captured.find((c) => c.ms === 30_000)?.fn;
+    assert.ok(probeTick, "the panel must schedule its slow visibility probe");
+    probeTick();
     await setup.waitForFrame((f) => f.includes("mimo-v2.6-pro") && !f.includes("$0.50"));
     const frame = setup.captureCharFrame();
-    assert.ok(frame.includes("Input"), "stale usage still renders");
-    assert.equal(frame.includes("Cost"), false, "but cost is hidden by the fresh visibility answer");
+    assert.ok(frame.includes("Input"), "stale usage still renders after the failed refetch");
+    assert.equal(frame.includes("Cost"), false, "but the interval probe's restricted answer hides cost");
+
+    // A failed later probe keeps the last known answer (here: hidden stays
+    // hidden; and a definitive visible must survive a throw).
+    stub.control.visibility = "throws";
+    probeTick();
+    await new Promise((r) => setTimeout(r, 120));
+    await setup.waitForVisualIdle();
+    assert.equal(frameHas(setup, "$0.50"), false, "failed later probe keeps the last known (hidden) answer");
   } finally {
     setup.renderer.destroy();
     for (const d of stub.disposers) await d();
@@ -919,5 +1026,284 @@ test("B7: inserting a session into the sorted store does not collapse the expand
   } finally {
     setup.renderer.destroy();
     for (const d of disposers) await d();
+  }
+});
+
+// --- Round 2: serialised ownership, dispose ordering, kv readiness ---
+//
+// The gated stub follows the real Kilo semantics the reviewer confirmed:
+// activate/deactivate set `enabled` synchronously, finish loading later,
+// and activate resolves true even if a concurrent deactivate disposed the
+// panel meanwhile. Overlapping unsynchronised syncs strand the panel off
+// with flag=false under exactly those semantics.
+
+function makeGatedPanelStub({ enabled = true, flag = undefined } = {}) {
+  const kv = new Map();
+  if (flag !== undefined) kv.set(RETIRED_KEY, flag);
+  const events = [];
+  const pending = [];
+  const state = { enabled };
+  const gate = (kind, apply) => {
+    events.push(kind);
+    apply();
+    return new Promise((resolve) => {
+      pending.push({ kind, resolve: () => resolve(true) });
+    });
+  };
+  const api = {
+    kv: {
+      get(key, fallback) {
+        return kv.has(key) ? kv.get(key) : fallback;
+      },
+      set(key, value) {
+        events.push(`kv:${key}=${String(value)}`);
+        kv.set(key, value);
+      },
+    },
+    client: { app: { async log() {} } },
+    plugins: {
+      list() {
+        return [{ id: PANEL_ID, enabled: state.enabled, active: state.enabled }];
+      },
+      activate() {
+        return gate("activate", () => {
+          state.enabled = true;
+        });
+      },
+      deactivate() {
+        return gate("deactivate", () => {
+          state.enabled = false;
+        });
+      },
+    },
+  };
+  const releaseAll = async () => {
+    for (let i = 0; i < 50 && pending.length > 0; i += 1) {
+      const next = pending.shift();
+      next.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  };
+  return { api, kv, events, pending, state, releaseAll };
+}
+
+const { markHostPanelDisposed } = shared;
+
+test("round2: overlapping syncs serialise and coalesce to the latest want (off then on)", async () => {
+  const stub = makeGatedPanelStub({ enabled: true });
+  const p1 = syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  const p2 = syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  const p3 = syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  const p4 = syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  await stub.releaseAll();
+  const results = await Promise.all([p1, p2, p3, p4]);
+  assert.deepStrictEqual(stub.events, [
+    `kv:${RETIRED_KEY}=true`,
+    "deactivate",
+    "activate",
+    `kv:${RETIRED_KEY}=false`,
+  ]);
+  assert.equal(stub.state.enabled, true, "ends on: the latest want won, applied after the in-flight switch settled");
+  assert.equal(stub.kv.get(RETIRED_KEY), false);
+  assert.deepStrictEqual(results, [true, true, true, true], "every coalesced caller settles with the chain's end state");
+});
+
+test("round2: overlapping syncs serialise in the other direction (on then off)", async () => {
+  const stub = makeGatedPanelStub({ enabled: false, flag: true });
+  const p1 = syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  const p2 = syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  await stub.releaseAll();
+  await Promise.all([p1, p2]);
+  assert.deepStrictEqual(stub.events, ["activate", `kv:${RETIRED_KEY}=false`, `kv:${RETIRED_KEY}=true`, "deactivate"]);
+  assert.equal(stub.state.enabled, false);
+  assert.equal(stub.kv.get(RETIRED_KEY), true, "our latest retirement stands claimed");
+});
+
+test("round2: activate answering true for a panel that is not really on never clears the claim", async () => {
+  const stub = makePanelStub({ enabled: false, flag: true });
+  // Host semantics: activate resolves true even though a concurrent
+  // deactivate disposed the panel while it loaded -- enabled stays false.
+  stub.api.plugins.activate = async () => {
+    stub.events.push("activate");
+    stub.state.enabled = false;
+    return true;
+  };
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  assert.equal(nowEnabled, false, "the re-read registry, not activate's true, decides");
+  assert.equal(stub.kv.get(RETIRED_KEY), true, "claim kept: the panel is still ours to restore");
+});
+
+test("round2: a hanging switch times out and does not block the chain", async () => {
+  const stub = makePanelStub({ enabled: true });
+  stub.api.plugins.deactivate = async () => {
+    stub.events.push("deactivate");
+    stub.state.enabled = false;
+    return new Promise(() => {}); // never settles
+  };
+  const started = Date.now();
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, false, { timeoutMs: 60 });
+  assert.ok(Date.now() - started < 2000, "the sync settled on the timeout, not on the hanging switch");
+  assert.equal(nowEnabled, false);
+  stub.api.plugins.activate = async () => {
+    stub.events.push("activate");
+    stub.state.enabled = true;
+    return true;
+  };
+  assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, true, { timeoutMs: 60 }), true, "the next sync runs freely behind the abandoned one");
+});
+
+test("round2: dispose restore enqueues last behind an in-flight switch, and later ordinary syncs return early", async () => {
+  const stub = makeGatedPanelStub({ enabled: true });
+  const retiring = syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  markHostPanelDisposed(stub.api, PANEL_ID);
+  const restoring = syncHostPanelOwnership(stub.api, PANEL_ID, true, { restore: true });
+  await stub.releaseAll();
+  assert.equal(await restoring, true);
+  await retiring;
+  const lateOrdinary = await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  assert.equal(lateOrdinary, true, "an ordinary sync after disposal reports current state without enqueueing");
+  assert.deepStrictEqual(stub.events, [
+    `kv:${RETIRED_KEY}=true`,
+    "deactivate",
+    "activate",
+    `kv:${RETIRED_KEY}=false`,
+  ]);
+  assert.equal(stub.state.enabled, true, "the dispose restore was the last writer");
+  assert.equal(stub.kv.get(RETIRED_KEY), false);
+});
+
+test("round2: kv not ready is unreadable -- no switch, no flag write -- until ready", async () => {
+  const stub = makePanelStub({ enabled: true });
+  stub.api.kv.ready = false;
+  assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, false), true, "reports current state");
+  assert.deepStrictEqual(stub.events, [], "nothing switched, nothing written while kv loads");
+  assert.equal(stub.kv.has(RETIRED_KEY), false);
+  stub.api.kv.ready = true;
+  assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, false), false);
+  assert.equal(stub.state.enabled, false);
+  assert.equal(stub.kv.get(RETIRED_KEY), true);
+});
+
+test("round2: the Kilo band effect waits for kv readiness, then syncs (user-disabled panel respected)", async () => {
+  const stub = makeKiloStubApi({ panelEnabled: false, flag: false });
+  const [ready, setReady] = kiloEntry.createSignal(false);
+  Object.defineProperty(stub.api.kv, "ready", { get: () => ready(), configurable: true });
+  const { setup } = await mountIntegratedPanelKilo(stub);
+  try {
+    await setup.waitForFrame((f) => f.includes("Session Tokens"));
+    await setup.waitForVisualIdle();
+    assert.equal(stub.state.panelEnabled, false, "panel stays off: kv not ready, and the flag says the user chose off");
+    assert.equal(stub.kv.get(RETIRED_KEY), false, "no claim write happened on the fallback read");
+
+    // Flip the panel on underneath (as if the user re-enabled it while kv
+    // loaded): once ready, the band effect reruns and retires it, claimed.
+    stub.state.panelEnabled = true;
+    setReady(true);
+    await new Promise((r) => setTimeout(r, 200));
+    await setup.waitForVisualIdle();
+    assert.equal(stub.state.panelEnabled, false, "after ready the effect reruns and the band retires the panel");
+    assert.equal(stub.kv.get(RETIRED_KEY), true, "claimed by us this time");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
+  }
+});
+
+test("round2: sidebar-off init restore defers until kv ready, and leaks nothing after dispose", async () => {
+  const stub = makeKiloStubApi({ panelEnabled: false, flag: true });
+  stub.api.kv.ready = false;
+  await kiloEntry.default.tui(stub.api, { sidebar: false, statusline: true, sidebar_mode: "integrated" });
+  await settle();
+  assert.equal(stub.state.panelEnabled, false, "not restored while kv is not ready (a write would be overwritten by the load)");
+  stub.api.kv.ready = true;
+  await settle();
+  await new Promise((r) => setTimeout(r, 350));
+  assert.equal(stub.state.panelEnabled, true, "restored once ready");
+  assert.equal(stub.kv.get(RETIRED_KEY), false);
+  for (const d of stub.disposers) await d();
+
+  const gone = makeKiloStubApi({ panelEnabled: false, flag: true });
+  gone.api.kv.ready = false;
+  await kiloEntry.default.tui(gone.api, { sidebar: false, statusline: true, sidebar_mode: "integrated" });
+  for (const d of gone.disposers) await d();
+  gone.api.kv.ready = true;
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(gone.state.panelEnabled, false, "disposed before ready: the deferred watcher was cleared, nothing fires after dispose");
+  assert.equal(gone.kv.get(RETIRED_KEY), true);
+});
+
+test("round2: sidebar-off init migration follows the persisted mode", async () => {
+  const standalone = makeKiloStubApi({ panelEnabled: false, flag: undefined });
+  await kiloEntry.default.tui(standalone.api, { sidebar: false, statusline: true, sidebar_mode: "standalone" });
+  await settle();
+  assert.equal(standalone.state.panelEnabled, false, "standalone + absent claim: not ours, stays off");
+  assert.equal(standalone.kv.get(RETIRED_KEY), false, "recorded as the user's choice");
+  for (const d of standalone.disposers) await d();
+
+  const integrated = makeKiloStubApi({ panelEnabled: false, flag: undefined });
+  await kiloEntry.default.tui(integrated.api, { sidebar: false, statusline: true, sidebar_mode: "integrated" });
+  await settle();
+  assert.equal(integrated.state.panelEnabled, true, "integrated + absent claim: an older version's retirement, restored once");
+  assert.equal(integrated.kv.get(RETIRED_KEY), false);
+  for (const d of integrated.disposers) await d();
+});
+
+test("round2: an effect firing after dispose cannot re-retire the panel", async () => {
+  const stub = makeKiloStubApi({ panelEnabled: true });
+  const { setup } = await mountIntegratedPanelKilo(stub);
+  try {
+    await setup.waitForFrame((f) => f.includes("Session Tokens"));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(stub.state.panelEnabled, false, "the band retired the host panel while running");
+    assert.equal(stub.kv.get(RETIRED_KEY), true);
+
+    await stub.disposers[0]();
+    assert.equal(stub.state.panelEnabled, true, "dispose restored it, last writer in the chain");
+
+    // Kilo awaits onDispose with the band still mounted, so its effect can
+    // fire during/after disposal. Fold the sidebar twice (off, then back on
+    // -- the second would retire the panel again without the disposed gate).
+    const toggle = stub.allCommands().find((c) => c.name === "oc-go-usage-display.toggle-sidebar");
+    assert.ok(toggle, "the sidebar toggle command must be registered");
+    toggle.run();
+    await settle();
+    toggle.run();
+    await settle();
+    assert.equal(stub.state.panelEnabled, true, "post-dispose effect firings switch nothing");
+    assert.equal(stub.kv.get(RETIRED_KEY), false);
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
+  }
+});
+
+test("round2: unrelated message-store changes do not sync the host panel (boolean memo)", async () => {
+  const stub = makeKiloStubApi({ panelEnabled: true });
+  let listCalls = 0;
+  const realList = stub.api.plugins.list;
+  stub.api.plugins.list = () => {
+    listCalls += 1;
+    return realList();
+  };
+  const [messages, setMessages] = kiloEntry.createSignal([]);
+  stub.api.state.session.messages = () => messages();
+  const { setup } = await mountIntegratedPanelKilo(stub);
+  try {
+    await setup.waitForFrame((f) => f.includes("Session Tokens"));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(stub.state.panelEnabled, false, "band retired the panel on mount");
+    listCalls = 0;
+    // Same provider, fresh array identity: bandState recomputes a fresh
+    // object, but the boolean wantEnabled is unchanged.
+    setMessages([
+      { id: "m1", sessionID: "ses_stub", role: "assistant", providerID: "opencode-go", modelID: "mimo-v2.6-pro", tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 },
+    ]);
+    await new Promise((r) => setTimeout(r, 200));
+    await setup.waitForVisualIdle();
+    assert.equal(listCalls, 0, "no sync ran for an unrelated message-store change");
+    assert.equal(stub.state.panelEnabled, false);
+  } finally {
+    setup.renderer.destroy();
+    for (const d of stub.disposers) await d();
   }
 });
