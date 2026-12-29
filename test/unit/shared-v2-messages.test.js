@@ -11,7 +11,6 @@ const TOKENS = { input: 100, output: 20, reasoning: 5, cache: { read: 200, write
 function v2Assistant(overrides = {}) {
   return {
     id: "msg_v2_1",
-    sessionID: "ses_v2",
     type: "assistant",
     model: { id: "mimo-v2.6-pro", providerID: "opencode-go" },
     cost: 0.5,
@@ -41,7 +40,7 @@ test("a v2 assistant message folds by its nested model/provider", () => {
   assert.equal(usage.models[0].steps, 1);
   assert.equal(usage.models[0].cost, 0.5);
   assert.deepStrictEqual(usage.models[0].tokens, TOKENS);
-  assert.deepStrictEqual(usage.sessionIDs, ["ses_v2"]);
+  assert.deepStrictEqual(usage.sessionIDs, [], "a real v2 assistant message carries no sessionID");
   assert.equal(usage.totals.steps, 1);
 });
 
@@ -78,17 +77,16 @@ test("flat provider/model win over the nested v2 spellings, per field", () => {
 test("user and model-switched messages never count, in either spelling", () => {
   const usage = aggregateModelUsageFromMessages([
     v2Assistant(),
-    { id: "u1", sessionID: "ses_v2", type: "user", model: { id: "x", providerID: "opencode-go" }, cost: 9, tokens: TOKENS },
+    { id: "u1", type: "user", model: { id: "x", providerID: "opencode-go" }, cost: 9, tokens: TOKENS },
     { id: "u2", sessionID: "ses_v2", role: "user", providerID: "opencode-go", modelID: "x", cost: 9, tokens: TOKENS },
     {
       id: "s1",
-      sessionID: "ses_v2",
       type: "model-switched",
       model: { id: "switched", providerID: "opencode-go" },
       cost: 9,
       tokens: TOKENS,
     },
-    { id: "u3", sessionID: "ses_v2", type: "user", role: "assistant", providerID: "opencode-go", modelID: "x", cost: 9, tokens: TOKENS },
+    { id: "u3", type: "user", role: "assistant", providerID: "opencode-go", modelID: "x", cost: 9, tokens: TOKENS },
   ]);
   assert.equal(usage.models.length, 1);
   assert.equal(usage.models[0].steps, 1);
