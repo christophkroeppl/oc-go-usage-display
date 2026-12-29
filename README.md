@@ -73,8 +73,10 @@ dir it shares with opencode v1:
 ```
 
 v2 discovers `<config>/plugins/` on its own, but a headless `serve` only loads
-what it is told, so the installer also names the package directory in
-`opencode.jsonc` `plugins`. The path is absolute, like Kilo's, because v2
+what it is told, so the installer also names the package directory in the
+existing server config's `plugins` (`opencode.jsonc`, or `opencode.json` when
+that is the only one present; a fresh install creates `opencode.jsonc`). The
+path is absolute, like Kilo's, because v2
 resolves a relative spec as a package name rather than against its config dir.
 Both halves live in one directory because v2 resolves `server`/`tui` entrypoints
 from a package directory; a flat `.tsx` in `plugins/` is ignored silently, and a
