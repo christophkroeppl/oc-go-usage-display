@@ -269,8 +269,8 @@ function installedConfigs(root) {
   return [
     path.join(root, "config", "opencode.jsonc"),
     path.join(root, "config", "tui.json"),
-    path.join(root, "xdg-config", "kilo", "kilo.json"),
-    path.join(root, "xdg-config", "kilo", "tui.json"),
+    path.join(root, "kilo-config", "kilo.json"),
+    path.join(root, "kilo-config", "tui.json"),
   ];
 }
 
@@ -394,8 +394,8 @@ test("install-cli non-TTY runs install every host, never prompts, and cannot han
       path.join(tmp.root, "config", "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.tsx"),
       path.join(tmp.root, "config", "plugins", "oc-go-usage-display", "index.ts"),
       path.join(tmp.root, "config", "plugins", "oc-go-usage-display", "tui.ts"),
-      path.join(tmp.root, "xdg-config", "kilo", "plugins", "oc-go-usage-display.kilo.ts"),
-      path.join(tmp.root, "xdg-config", "kilo", "plugins", "oc-go-usage-display.kilo.tsx"),
+      path.join(tmp.root, "kilo-config", "plugins", "oc-go-usage-display.kilo.ts"),
+      path.join(tmp.root, "kilo-config", "plugins", "oc-go-usage-display.kilo.tsx"),
     ]) {
       assert.equal(
         fs.existsSync(file),
@@ -436,7 +436,7 @@ test(
       // Enter is the default: the on-PATH host only. Kilo was offered, never
       // preselected, so nothing of kilo's was written.
       assert.equal(fs.existsSync(path.join(tmp.root, "config", "opencode.jsonc")), true);
-      assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "kilo.json")), false);
+      assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "kilo.json")), false);
     } finally {
       tmp.cleanup();
     }
@@ -461,7 +461,7 @@ test("install-cli a struck-through host is still selectable by number", { skip: 
     // A host with no binary on PATH stays choosable: pre-installing config for
     // an app you have not installed yet is a legitimate reason.
     assert.match(plain(result.stdout), /binary not on PATH/);
-    assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "kilo.json")), true);
+    assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "kilo.json")), true);
     assert.equal(fs.existsSync(path.join(tmp.root, "config", "opencode.jsonc")), false);
   } finally {
     tmp.cleanup();
@@ -478,7 +478,7 @@ test(
       fs.mkdirSync(stubDir, { recursive: true });
       fs.writeFileSync(path.join(stubDir, "opencode"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       const args = [INIT_BIN, "--repo", REPO_DIR, "--copy"];
-      const ptyEnv = { PATH: stubDir };
+      const ptyEnv = { PATH: stubDir, NO_COLOR: "" };
 
       const onTty = runOnPty(process.execPath, args, {
         root: tmp.root,
@@ -538,7 +538,7 @@ test("install-cli --target short-circuits the prompt even on a TTY", { skip: NO_
       !result.stdout.includes("which host(s)?"),
       `explicit --target must not prompt: ${result.stdout}`,
     );
-    assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "kilo.json")), true);
+    assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "kilo.json")), true);
     assert.equal(fs.existsSync(path.join(tmp.root, "config", "opencode.jsonc")), false);
   } finally {
     tmp.cleanup();
@@ -548,7 +548,7 @@ test("install-cli --target short-circuits the prompt even on a TTY", { skip: NO_
 test("install-cli a broken second-host config leaves the first host untouched", () => {
   const tmp = makeConfigDir();
   try {
-    const kiloConfigDir = path.join(tmp.root, "xdg-config", "kilo");
+    const kiloConfigDir = path.join(tmp.root, "kilo-config");
     fs.mkdirSync(kiloConfigDir, { recursive: true });
     const broken = path.join(kiloConfigDir, "kilo.json");
     fs.writeFileSync(broken, "{ not json\n", "utf8");
@@ -567,7 +567,7 @@ test("install-cli a broken second-host config leaves the first host untouched", 
     assert.equal(fs.readFileSync(broken, "utf8"), "{ not json\n");
     assert.equal(fs.existsSync(path.join(tmp.root, "config", "opencode.jsonc")), false);
     assert.equal(fs.existsSync(path.join(tmp.root, "config", "plugins")), false);
-    assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "plugins")), false);
+    assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "plugins")), false);
   } finally {
     tmp.cleanup();
   }
@@ -632,7 +632,7 @@ test("install-cli --sidebar under --target all applies to opencode v1 only and s
       fs.existsSync(path.join(tmp.root, "config", "plugins", "oc-go-usage-display", "index.ts")),
       true,
     );
-    assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "kilo.json")), true);
+    assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "kilo.json")), true);
   } finally {
     tmp.cleanup();
   }
@@ -785,7 +785,7 @@ test("install-cli a prompted choice applies toggles to opencode v1 only", { skip
     assert.match(result.stdout, /apply to opencode only; not applied to kilo/);
     const tui = JSON.parse(fs.readFileSync(path.join(tmp.root, "config", "tui.json"), "utf8"));
     assert.equal(tui.plugin[0][1].sidebar, false);
-    assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "kilo.json")), true);
+    assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "kilo.json")), true);
   } finally {
     tmp.cleanup();
   }
@@ -833,8 +833,130 @@ test("install-cli a delayed TTY answer picks the non-default host", { skip: NO_P
     clearTimeout(timer);
     assert.equal(code, 0, stdout);
     assert.match(stdout.replace(/\r\n/g, "\n"), /Install for \[1\]/);
-    assert.equal(fs.existsSync(path.join(tmp.root, "xdg-config", "kilo", "kilo.json")), true);
+    assert.equal(fs.existsSync(path.join(tmp.root, "kilo-config", "kilo.json")), true);
     assert.equal(fs.existsSync(path.join(tmp.root, "config", "opencode.jsonc")), false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-cli status --config-dir passes on a healthy v1-only install", () => {
+  const tmp = makeConfigDir();
+  try {
+    const init = runNode([INIT_BIN, "--repo", REPO_DIR, "--target", "opencode", "--config-dir", tmp.configDir, "--copy"], {
+      root: tmp.root,
+      cwd: REPO_DIR,
+      timeout: 60000,
+    });
+    assert.equal(init.code, 0, init.stderr);
+    const status = runNode(
+      [path.join(REPO_DIR, "bin", "oc-go-usage-display-status.js"), "--config-dir", tmp.configDir],
+      { root: tmp.root, cwd: REPO_DIR, timeout: 60000 },
+    );
+    assert.equal(status.code, 0, `${status.stdout}\n${status.stderr}`);
+    assert.match(status.stdout, /targets: opencode\)/);
+    assert.ok(!status.stdout.includes("opencode-v2"), status.stdout);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-cli status --config-dir on an empty dir fails with a clear message", () => {
+  const tmp = makeConfigDir();
+  try {
+    const status = runNode(
+      [path.join(REPO_DIR, "bin", "oc-go-usage-display-status.js"), "--config-dir", tmp.configDir],
+      { root: tmp.root, cwd: REPO_DIR, timeout: 60000 },
+    );
+    assert.equal(status.code, 1, `expected exit 1, got ${status.code}: ${status.stdout}`);
+    assert.match(status.stderr, /no installed plugin found for the hosts selected by --config-dir/);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-cli remove warns and skips an unrelated broken cli.json", () => {
+  const tmp = makeConfigDir();
+  try {
+    const init = runNode([INIT_BIN, "--repo", REPO_DIR, "--target", "opencode-v2", "--config-dir", tmp.configDir, "--copy"], {
+      root: tmp.root,
+      cwd: REPO_DIR,
+      timeout: 60000,
+    });
+    assert.equal(init.code, 0, init.stderr);
+    const cliPath = path.join(tmp.configDir, "cli.json");
+    fs.writeFileSync(cliPath, "{ broken and unrelated\n", "utf8");
+
+    const remove = runNode(
+      [path.join(REPO_DIR, "bin", "oc-go-usage-display-remove.js"), "--config-dir", tmp.configDir],
+      { root: tmp.root, cwd: REPO_DIR, timeout: 60000 },
+    );
+    assert.equal(remove.code, 0, `${remove.stdout}\n${remove.stderr}`);
+    assert.match(`${remove.stdout}\n${remove.stderr}`, /warning: skipping .*cli\.json/);
+    assert.equal(fs.readFileSync(cliPath, "utf8"), "{ broken and unrelated\n");
+    assert.equal(fs.existsSync(path.join(tmp.configDir, "plugins", "oc-go-usage-display", "index.ts")), false);
+    const config = JSON.parse(fs.readFileSync(path.join(tmp.configDir, "opencode.jsonc"), "utf8"));
+    assert.deepEqual(config.plugins, []);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-cli remove aborts before any change when a broken config mentions the plugin", () => {
+  const tmp = makeConfigDir();
+  try {
+    const init = runNode([INIT_BIN, "--repo", REPO_DIR, "--target", "opencode-v2", "--config-dir", tmp.configDir, "--copy"], {
+      root: tmp.root,
+      cwd: REPO_DIR,
+      timeout: 60000,
+    });
+    assert.equal(init.code, 0, init.stderr);
+    fs.writeFileSync(path.join(tmp.configDir, "cli.json"), "{ broken oc-go-usage-display\n", "utf8");
+
+    const remove = runNode(
+      [path.join(REPO_DIR, "bin", "oc-go-usage-display-remove.js"), "--config-dir", tmp.configDir],
+      { root: tmp.root, cwd: REPO_DIR, timeout: 60000 },
+    );
+    assert.equal(remove.code, 1, `expected exit 1, got ${remove.code}: ${remove.stdout}`);
+    assert.match(remove.stderr, /cannot parse .*cli\.json/);
+    assert.equal(fs.existsSync(path.join(tmp.configDir, "plugins", "oc-go-usage-display", "index.ts")), true);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-cli v2-only init survives a tui.json it will not edit", () => {
+  const tmp = makeConfigDir();
+  try {
+    const seeded = '{ "plugin": "not-an-array" }\n';
+    fs.writeFileSync(path.join(tmp.configDir, "tui.json"), seeded, "utf8");
+    const init = runNode([INIT_BIN, "--repo", REPO_DIR, "--target", "opencode-v2", "--config-dir", tmp.configDir, "--copy"], {
+      root: tmp.root,
+      cwd: REPO_DIR,
+      timeout: 60000,
+    });
+    assert.equal(init.code, 0, `${init.stdout}\n${init.stderr}`);
+    assert.match(`${init.stdout}\n${init.stderr}`, /warning: skipping legacy repair/);
+    assert.equal(fs.readFileSync(path.join(tmp.configDir, "tui.json"), "utf8"), seeded);
+    assert.equal(fs.existsSync(path.join(tmp.configDir, "plugins", "oc-go-usage-display", "index.ts")), true);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("install-cli an unreadable must-edit config fails preflight before any write", () => {
+  const tmp = makeConfigDir();
+  try {
+    fs.mkdirSync(path.join(tmp.configDir, "tui.json"));
+    const init = runNode([INIT_BIN, "--repo", REPO_DIR, "--target", "opencode", "--config-dir", tmp.configDir, "--copy"], {
+      root: tmp.root,
+      cwd: REPO_DIR,
+      timeout: 60000,
+    });
+    assert.equal(init.code, 1, `expected exit 1, got ${init.code}: ${init.stdout}`);
+    assert.match(init.stderr, /cannot read .*tui\.json/);
+    assert.equal(fs.existsSync(path.join(tmp.configDir, "opencode.jsonc")), false);
+    assert.equal(fs.existsSync(path.join(tmp.configDir, "plugins")), false);
   } finally {
     tmp.cleanup();
   }

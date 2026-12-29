@@ -283,7 +283,8 @@ export function resolveRemoveTargets(argv) {
 // Status checks only the hosts that have something installed unless the caller
 // asked for specific ones.
 export function resolveStatusTargets(argv) {
-  return explicitTargets(argv);
+  const info = explicitTargetInfo(argv);
+  return info !== null && info.source === "target" ? info.targets : null;
 }
 
 export function explicitTargetInfo(argv) {
@@ -394,13 +395,18 @@ export function parseJsonTolerant(text, filePath) {
   return parseJsonc(text, filePath);
 }
 
-export function readJsonFile(filePath) {
-  let raw;
+export function readTextIfPresent(filePath) {
   try {
-    raw = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return { found: false, value: null };
+    return fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    if (error !== null && typeof error === "object" && error.code === "ENOENT") return null;
+    fail(`cannot read ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+export function readJsonFile(filePath) {
+  const raw = readTextIfPresent(filePath);
+  if (raw === null) return { found: false, value: null };
   return { found: true, value: parseJsonTolerant(raw, filePath) };
 }
 
@@ -427,6 +433,9 @@ export function writeTextAtomic(filePath, content) {
     }
     break;
   }
+  if (safeLstat(target)?.isSymbolicLink()) {
+    fail(`cannot write ${filePath}: symlink loop at ${target}`);
+  }
   const dir = path.dirname(target);
   fs.mkdirSync(dir, { recursive: true });
   const tempPath = path.join(dir, `.${path.basename(target)}.tmp-${process.pid}-${randomUUID()}`);
@@ -447,7 +456,8 @@ export function writeJsonFile(filePath, value) {
 }
 
 export function editJsonArrayFile(filePath, key, updater) {
-  const raw = fs.readFileSync(filePath, "utf8");
+  const raw = readTextIfPresent(filePath);
+  if (raw === null) fail(`cannot read ${filePath}`);
   const result = editTopLevelArrayText(raw, key, filePath, updater);
   if (result.changed) writeTextAtomic(filePath, result.text);
   return result.changed;
@@ -479,9 +489,9 @@ function serverConfigEntries(host, configDir) {
 
 function touchedConfigEntries(host, configDir) {
   const entries = new Map();
-  const add = (fileName, key) => {
+  const add = (fileName, key, required = true) => {
     const filePath = path.join(configDir, fileName);
-    entries.set(`${filePath}\0${key}`, { filePath, fileName, key });
+    entries.set(`${filePath}\0${key}`, { filePath, fileName, key, required });
   };
   if (host === "kilo") {
     add("kilo.json", "plugin");
@@ -489,10 +499,10 @@ function touchedConfigEntries(host, configDir) {
   } else if (host === "opencode-v2") {
     add("opencode.jsonc", "plugins");
     add("opencode.json", "plugins");
-    add("opencode.jsonc", "plugin");
-    add("opencode.json", "plugin");
-    add("cli.json", "plugins");
-    add("tui.json", "plugin");
+    add("opencode.jsonc", "plugin", false);
+    add("opencode.json", "plugin", false);
+    add("cli.json", "plugins", false);
+    add("tui.json", "plugin", false);
   } else {
     add("opencode.jsonc", "plugin");
     add("opencode.json", "plugin");
@@ -501,26 +511,97 @@ function touchedConfigEntries(host, configDir) {
   return [...entries.values()];
 }
 
-export function preflightConfigs(entries) {
+export function preflightConfigs(entries, { mode = "normal" } = {}) {
   const byFile = new Map();
   for (const { host, configDir } of entries) {
     for (const entry of touchedConfigEntries(host, configDir)) {
-      if (!byFile.has(entry.filePath))
-        byFile.set(entry.filePath, { fileName: entry.fileName, keys: new Set() });
-      byFile.get(entry.filePath).keys.add(entry.key);
+      if (!byFile.has(entry.filePath)) {
+        byFile.set(entry.filePath, { fileName: entry.fileName, requiredKeys: new Set(), repairKeys: new Set() });
+      }
+      const group = byFile.get(entry.filePath);
+      if (entry.required) group.requiredKeys.add(entry.key);
+      else group.repairKeys.add(entry.key);
     }
   }
-  for (const [filePath, { fileName, keys }] of byFile) {
-    if (!fs.existsSync(filePath)) continue;
+  const skippedFiles = new Set();
+  const skippedKeys = new Set();
+  const skipForRemove = (filePath, error) => {
+    console.error(`warning: skipping ${filePath} during remove: ${cliErrorMessage(error)}`);
+    skippedFiles.add(filePath);
+  };
+  for (const [filePath, { fileName, requiredKeys, repairKeys }] of byFile) {
     let raw;
     try {
       raw = fs.readFileSync(filePath, "utf8");
-    } catch {
+    } catch (error) {
+      if (error !== null && typeof error === "object" && error.code === "ENOENT") continue;
+      const readError = new Error(
+        `oc-go-usage-display: cannot read ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (mode === "remove" || requiredKeys.size > 0) throw readError;
+      skippedFiles.add(filePath);
       continue;
     }
-    const value = parseJsonc(raw, filePath);
-    if (!isRecord(value)) fail(`${fileName} is not an object: ${filePath}`);
-    for (const key of keys) checkTopLevelArray(raw, key, filePath);
+    const mentionsOurs = raw.includes("oc-go-usage-display");
+    let value;
+    try {
+      value = parseJsonc(raw, filePath);
+      if (!isRecord(value)) fail(`${fileName} is not an object: ${filePath}`);
+    } catch (error) {
+      if (mode === "remove" && !mentionsOurs) {
+        skipForRemove(filePath, error);
+        continue;
+      }
+      if (mode === "normal" && requiredKeys.size === 0) {
+        skippedFiles.add(filePath);
+        continue;
+      }
+      throw error;
+    }
+    let skipFile = false;
+    for (const key of requiredKeys) {
+      try {
+        checkTopLevelArray(raw, key, filePath);
+      } catch (error) {
+        if (mode === "remove" && !mentionsOurs) {
+          skipForRemove(filePath, error);
+          skipFile = true;
+          break;
+        }
+        throw error;
+      }
+    }
+    if (skipFile) continue;
+    for (const key of repairKeys) {
+      try {
+        checkTopLevelArray(raw, key, filePath);
+      } catch (error) {
+        if (mode === "remove") {
+          if (!mentionsOurs) {
+            skipForRemove(filePath, error);
+            skipFile = true;
+            break;
+          }
+          throw error;
+        }
+        skippedKeys.add(`${filePath}\0${key}`);
+      }
+    }
+  }
+  return { skippedFiles, skippedKeys };
+}
+
+function warnSkipRepair(filePath, error) {
+  console.error(`warning: skipping legacy repair in ${filePath}: ${cliErrorMessage(error)}`);
+}
+
+function repairEdit(filePath, key, updater) {
+  try {
+    if (readTextIfPresent(filePath) === null) return false;
+    return editJsonArrayFile(filePath, key, updater);
+  } catch (error) {
+    warnSkipRepair(filePath, error);
+    return false;
   }
 }
 
@@ -607,13 +688,59 @@ function adoptLegacyV1Files(configDir) {
     rewriteConfigSpecs(configDir, fileName, "plugin", replacements);
   for (const fileName of LEGACY_TUI_CONFIGS)
     rewriteConfigSpecs(configDir, fileName, "plugin", replacements);
+  dedupeLegacySpecsAcrossFiles(configDir);
+}
+
+function dedupeLegacySpecsAcrossFiles(configDir) {
+  const files = ["opencode.jsonc", "opencode.json", "tui.json"].map((fileName) =>
+    path.join(configDir, fileName),
+  );
+  for (const ownSpec of [SERVER_PLUGIN_REL, TUI_PLUGIN_REL]) {
+    const ownResolved = path.resolve(configDir, ownSpec);
+    let firstFile = null;
+    let keeperFile = null;
+    for (const filePath of files) {
+      let value;
+      try {
+        const read = readJsonFile(filePath);
+        if (!read.found) continue;
+        value = read.value;
+      } catch {
+        continue;
+      }
+      if (!isRecord(value) || !Array.isArray(value.plugin)) continue;
+      for (const entry of value.plugin) {
+        const spec = entrySpec(entry);
+        if (spec === null || path.resolve(configDir, spec) !== ownResolved) continue;
+        if (firstFile === null) firstFile = filePath;
+        const hasOptions =
+          (Array.isArray(entry) && entry.length > 1) || (isRecord(entry) && "options" in entry);
+        if (hasOptions && keeperFile === null) keeperFile = filePath;
+      }
+    }
+    if (firstFile === null) continue;
+    if (keeperFile === null) keeperFile = firstFile;
+    let kept = false;
+    for (const filePath of files) {
+      repairEdit(filePath, "plugin", (plugins) =>
+        plugins.filter((entry) => {
+          const spec = entrySpec(entry);
+          if (spec === null || path.resolve(configDir, spec) !== ownResolved) return true;
+          if (filePath === keeperFile && !kept) {
+            kept = true;
+            return true;
+          }
+          return false;
+        }),
+      );
+    }
+  }
 }
 
 function rewriteConfigSpecs(configDir, fileName, key, replacements) {
   const filePath = path.join(configDir, fileName);
-  if (!fs.existsSync(filePath)) return;
   const ownNewSpecs = new Set(replacements.values());
-  editJsonArrayFile(filePath, key, (plugins) => {
+  repairEdit(filePath, key, (plugins) => {
     const seen = new Set();
     const next = [];
     for (const entry of plugins) {
@@ -634,10 +761,10 @@ function rewriteConfigSpec(configDir, entry, replacements) {
     return replacements.get(path.resolve(configDir, entry)) ?? entry;
   }
   if (Array.isArray(entry)) {
-    const [spec, options] = entry;
+    const [spec] = entry;
     if (typeof spec !== "string") return entry;
     const rewritten = replacements.get(path.resolve(configDir, spec));
-    return rewritten === undefined ? entry : [rewritten, options];
+    return rewritten === undefined ? entry : [rewritten, ...entry.slice(1)];
   }
   if (isRecord(entry) && typeof entry.package === "string") {
     const rewritten = replacements.get(path.resolve(configDir, entry.package));
@@ -672,8 +799,7 @@ function removeLegacyFlatFiles(pluginsDir) {
   );
   for (const [fileName, key] of LEGACY_V2_CONFIGS) {
     const filePath = path.join(configDir, fileName);
-    if (!fs.existsSync(filePath)) continue;
-    editJsonArrayFile(filePath, key, (plugins) =>
+    repairEdit(filePath, key, (plugins) =>
       plugins.filter((entry) => {
         const spec = entrySpec(entry);
         return spec === null || !stale.has(path.resolve(configDir, spec));
@@ -728,14 +854,13 @@ export function ensureServerEntry(configDir, { create = true, host = "opencode" 
   const spec = pluginSpec(host, configDir, "server");
   const discovered = layout.discovered === true;
   const entries = serverConfigEntries(host, configDir);
-  let primaryFound = false;
-  for (const entry of entries) {
-    if (!fs.existsSync(entry.filePath)) continue;
-    checkTopLevelArray(fs.readFileSync(entry.filePath, "utf8"), entry.key, entry.filePath);
-  }
-  entries.forEach((entry, index) => {
+  const presentFlags = entries.map((entry) => {
+    const raw = readTextIfPresent(entry.filePath);
+    if (raw !== null) checkTopLevelArray(raw, entry.key, entry.filePath);
+    return raw !== null;
+  });
+  entries.forEach((entry) => {
     const { found, value } = readJsonFile(entry.filePath);
-    if (index === 0) primaryFound = found;
     if (!found) return;
     if (!isRecord(value)) fail(`${entry.fileName} is not an object: ${entry.filePath}`);
     if (entry.key in value && !Array.isArray(value[entry.key])) {
@@ -750,8 +875,9 @@ export function ensureServerEntry(configDir, { create = true, host = "opencode" 
       return { changed: false, present: true, discovered };
     }
   }
-  const primary = entries[0];
-  if (!primaryFound) {
+  const primaryIndex = presentFlags[0] ? 0 : presentFlags[1] ? 1 : 0;
+  const primary = entries[primaryIndex];
+  if (!presentFlags[primaryIndex]) {
     if (!create) return { changed: false, present: false, discovered };
     writeJsonFile(primary.filePath, { [primary.key]: [spec] });
     return { changed: true, present: true, discovered };
@@ -784,7 +910,7 @@ export function readTuiSelection(configDir, host = "opencode") {
   for (const entry of plugins) {
     const normalized = normalizeTuiEntry(entry);
     if (normalized === null) continue;
-    if (normalized.spec !== spec) continue;
+    if (!entrySpecMatches(entry, spec, configDir)) continue;
     return {
       found: true,
       entry: true,
@@ -871,7 +997,7 @@ export function ensureTuiEntry(
     const next = plugins.map((entry) => {
       const normalized = normalizeTuiEntry(entry);
       if (normalized === null) return entry;
-      if (normalized.spec !== spec) return entry;
+      if (!entrySpecMatches(entry, spec, configDir)) return entry;
       seen = true;
       if (!layout.tuiOptions) {
         if (useObjectForm && isRecord(entry) && !("options" in entry)) return entry;
@@ -890,11 +1016,17 @@ export function ensureTuiEntry(
           entry[1].sidebar === sidebarFinal &&
           entry[1].statusline === statuslineFinal;
       if (matches) return entry;
-      return layout.tuiOptions
-        ? useObjectForm
-          ? { package: spec, options: { sidebar: sidebarFinal, statusline: statuslineFinal } }
-          : [spec, { sidebar: sidebarFinal, statusline: statuslineFinal }]
-        : desiredEntry;
+      if (useObjectForm) {
+        const existingOptions = isRecord(entry) && isRecord(entry.options) ? entry.options : {};
+        return {
+          ...(isRecord(entry) ? entry : {}),
+          package: spec,
+          options: { ...existingOptions, sidebar: sidebarFinal, statusline: statuslineFinal },
+        };
+      }
+      const existingOptions = Array.isArray(entry) && isRecord(entry[1]) ? entry[1] : {};
+      const rest = Array.isArray(entry) ? entry.slice(2) : [];
+      return [spec, { ...existingOptions, sidebar: sidebarFinal, statusline: statuslineFinal }, ...rest];
     });
     if (!seen) next.push(desiredEntry);
     return next;
@@ -957,11 +1089,12 @@ export function removePluginFiles(configDir, host = "opencode") {
   return { removed, kept };
 }
 
-export function removeServerEntry(configDir, { host = "opencode" } = {}) {
+export function removeServerEntry(configDir, { host = "opencode", skipFiles = new Set() } = {}) {
   hostLayout(host);
   let changed = false;
   for (const entry of serverConfigEntries(host, configDir)) {
-    if (!fs.existsSync(entry.filePath)) continue;
+    if (skipFiles.has(entry.filePath)) continue;
+    if (readTextIfPresent(entry.filePath) === null) continue;
     const { value } = readJsonFile(entry.filePath);
     if (!isRecord(value)) fail(`${entry.fileName} is not an object: ${entry.filePath}`);
     if (!(entry.key in value)) continue;
@@ -973,11 +1106,12 @@ export function removeServerEntry(configDir, { host = "opencode" } = {}) {
   return { changed, present: false };
 }
 
-export function removeTuiEntry(configDir, host = "opencode") {
+export function removeTuiEntry(configDir, host = "opencode", { skipFiles = new Set() } = {}) {
   const layout = hostLayout(host);
   if (layout.discovered) return { changed: false, present: false };
   const filePath = path.join(configDir, "tui.json");
-  if (!fs.existsSync(filePath)) return { changed: false, present: false };
+  if (skipFiles.has(filePath)) return { changed: false, present: false };
+  if (readTextIfPresent(filePath) === null) return { changed: false, present: false };
   const { value } = readJsonFile(filePath);
   if (!isRecord(value)) fail(`tui.json is not an object: ${filePath}`);
   if (!("plugin" in value)) return { changed: false, present: false };

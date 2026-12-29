@@ -22,11 +22,14 @@ import {
   openCodeDirFromArgv,
   parseJsonTolerant,
   parseOptionalToggle,
+  preflightConfigs,
+  readJsonFile,
   parseTargetChoice,
   parseTargetList,
   planToggles,
   readFlag,
   readTuiSelection,
+  resolveStatusTargets,
   removePluginFiles,
   removeServerEntry,
   removeTuiEntry,
@@ -739,4 +742,219 @@ test("opencode config dir honours XDG_CONFIG_HOME and empty env vars mean unset"
       else process.env[key] = value;
     }
   }
+});
+
+test("an emoji in a comment before the edit does not corrupt the config", () => {
+  withTempDir((dir) => {
+    const filePath = path.join(dir, "opencode.jsonc");
+    const seeded = `{\n  // sum-up \u{1F600} \u{1F525}\n  "plugin": ["other-\u{1F600}"]\n}\n`;
+    fs.writeFileSync(filePath, seeded, "utf8");
+    const ensured = ensureServerEntry(dir);
+    assert.equal(ensured.changed, true);
+    const text = fs.readFileSync(filePath, "utf8");
+    assert.ok(text.includes("\u{1F600}"), text);
+    assert.deepEqual(parseJsonTolerant(text, filePath).plugin, [
+      "other-\u{1F600}",
+      "./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts",
+    ]);
+  });
+});
+
+test("only ENOENT means missing: symlink loops fail clearly and dangling symlinks still work", () => {
+  withTempDir((dir) => {
+    const loopA = path.join(dir, "opencode.jsonc");
+    const loopB = path.join(dir, "loop-b.jsonc");
+    fs.symlinkSync(loopB, loopA);
+    fs.symlinkSync(loopA, loopB);
+    assert.throws(() => readJsonFile(loopA), /cannot read .*opencode\.jsonc/);
+    assert.throws(() => preflightConfigs([{ host: "opencode", configDir: dir }]), /cannot read .*opencode\.jsonc/);
+  });
+  withTempDir((dir) => {
+    const target = path.join(dir, "real", "opencode.jsonc");
+    const linkPath = path.join(dir, "opencode.jsonc");
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.symlinkSync(target, linkPath);
+    const ensured = ensureServerEntry(dir);
+    assert.equal(ensured.changed, true);
+    assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")).plugin, [
+      "./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts",
+    ]);
+  });
+});
+
+test("a directory where a config file belongs fails in preflight naming the file", () => {
+  withTempDir((dir) => {
+    fs.mkdirSync(path.join(dir, "tui.json"));
+    assert.throws(() => preflightConfigs([{ host: "opencode", configDir: dir }]), /cannot read .*tui\.json/);
+  });
+});
+
+test("legacy tuple shapes are preserved when rewriting flat specs", () => {
+  withTempDir((dir) => {
+    fs.writeFileSync(
+      path.join(dir, "tui.json"),
+      JSON.stringify({
+        plugin: [
+          ["./plugins/oc-go-usage-display.tsx"],
+          ["./plugins/oc-go-usage-display.tsx", { sidebar: false }, "extra"],
+        ],
+      }),
+      "utf8",
+    );
+    linkPluginFiles(REPO_DIR, dir, "copy");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "tui.json"), "utf8")).plugin, [
+      ["./plugins/oc-go-usage-display-v1/oc-go-usage-display.tsx"],
+    ]);
+  });
+  withTempDir((dir) => {
+    fs.writeFileSync(
+      path.join(dir, "tui.json"),
+      JSON.stringify({ plugin: [["./plugins/oc-go-usage-display.tsx", { sidebar: false }, "extra"]] }),
+      "utf8",
+    );
+    linkPluginFiles(REPO_DIR, dir, "copy");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "tui.json"), "utf8")).plugin, [
+      ["./plugins/oc-go-usage-display-v1/oc-go-usage-display.tsx", { sidebar: false }, "extra"],
+    ]);
+  });
+});
+
+test("tui entries match by resolved path and toggle changes merge into existing options", () => {
+  withTempDir((dir) => {
+    const absolute = path.join(dir, "plugins", "oc-go-usage-display-v1", "oc-go-usage-display.tsx");
+    fs.writeFileSync(
+      path.join(dir, "tui.json"),
+      JSON.stringify({ plugin: [[absolute, { sidebar: true, statusline: true, custom: 7 }], "other"] }),
+      "utf8",
+    );
+    const before = readTuiSelection(dir);
+    assert.equal(before.entry, true);
+    assert.equal(before.sidebar, true);
+    const ensured = ensureTuiEntry(dir, { sidebar: false });
+    assert.equal(ensured.entry, true);
+    assert.equal(ensured.sidebar, false);
+    const plugins = JSON.parse(fs.readFileSync(path.join(dir, "tui.json"), "utf8")).plugin;
+    assert.equal(plugins.length, 2);
+    assert.deepEqual(plugins[0], [
+      "./plugins/oc-go-usage-display-v1/oc-go-usage-display.tsx",
+      { sidebar: false, statusline: true, custom: 7 },
+    ]);
+    assert.equal(plugins[1], "other");
+  });
+});
+
+test("when only opencode.json exists the entry is added there, not in a new opencode.jsonc", () => {
+  withTempDir((dir) => {
+    fs.writeFileSync(path.join(dir, "opencode.json"), JSON.stringify({ plugin: ["other"] }), "utf8");
+    const ensured = ensureServerEntry(dir);
+    assert.equal(ensured.changed, true);
+    assert.equal(fs.existsSync(path.join(dir, "opencode.jsonc")), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "opencode.json"), "utf8")).plugin, [
+      "other",
+      "./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts",
+    ]);
+  });
+  withTempDir((dir) => {
+    linkPluginFiles(REPO_DIR, dir, "copy", "opencode-v2");
+    fs.writeFileSync(path.join(dir, "opencode.json"), JSON.stringify({ plugins: ["other"] }), "utf8");
+    const ensured = ensureServerEntry(dir, { host: "opencode-v2" });
+    assert.equal(ensured.changed, true);
+    assert.equal(fs.existsSync(path.join(dir, "opencode.jsonc")), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "opencode.json"), "utf8")).plugins, [
+      "other",
+      path.join(dir, "plugins", "oc-go-usage-display"),
+    ]);
+  });
+});
+
+test("legacy dedupe across opencode.json and opencode.jsonc keeps one entry with its options", () => {
+  withTempDir((dir) => {
+    fs.writeFileSync(
+      path.join(dir, "opencode.jsonc"),
+      JSON.stringify({ plugin: ["./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts"] }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "opencode.json"),
+      JSON.stringify({ plugin: [["./plugins/oc-go-usage-display.ts", { keep: true }]] }),
+      "utf8",
+    );
+    linkPluginFiles(REPO_DIR, dir, "copy");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "opencode.jsonc"), "utf8")).plugin, []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "opencode.json"), "utf8")).plugin, [
+      ["./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts", { keep: true }],
+    ]);
+  });
+});
+
+test("a v2-only install warns and skips a tui.json it will not edit instead of failing", () => {
+  withTempDir((dir) => {
+    const seeded = '{ "plugin": "not-an-array" }\n';
+    fs.writeFileSync(path.join(dir, "tui.json"), seeded, "utf8");
+    fs.writeFileSync(path.join(dir, "cli.json"), "{ broken json\n", "utf8");
+    const warnings = [];
+    const originalError = console.error;
+    console.error = (...args) => warnings.push(args.join(" "));
+    try {
+      linkPluginFiles(REPO_DIR, dir, "copy", "opencode-v2");
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(fs.readFileSync(path.join(dir, "tui.json"), "utf8"), seeded);
+    assert.equal(fs.readFileSync(path.join(dir, "cli.json"), "utf8"), "{ broken json\n");
+    assert.equal(fs.existsSync(path.join(dir, "plugins", "oc-go-usage-display", "index.ts")), true);
+    assert.ok(warnings.some((line) => line.includes("warning: skipping legacy repair")), warnings.join("\n"));
+  });
+});
+
+test("removing one entry keeps neighbouring comments", () => {
+  withTempDir((dir) => {
+    const filePath = path.join(dir, "opencode.jsonc");
+    fs.writeFileSync(
+      filePath,
+      '{\n  "plugin": [\n    "a",\n    /* keep before */ "./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts", // keep after\n    "b"\n  ]\n}\n',
+      "utf8",
+    );
+    const removed = removeServerEntry(dir);
+    assert.equal(removed.changed, true);
+    const text = fs.readFileSync(filePath, "utf8");
+    assert.ok(text.includes("/* keep before */"), text);
+    assert.ok(text.includes("// keep after"), text);
+    assert.deepEqual(parseJsonTolerant(text, filePath).plugin, ["a", "b"]);
+  });
+});
+
+test("comma errors are rejected with the file untouched", () => {
+  for (const seeded of [
+    '{\n  "plugin": [,]\n}\n',
+    '{\n  "plugin": [, "a"]\n}\n',
+    '{\n  "plugin": ["a",, "b"]\n}\n',
+  ]) {
+    withTempDir((dir) => {
+      const filePath = path.join(dir, "opencode.jsonc");
+      fs.writeFileSync(filePath, seeded, "utf8");
+      assert.throws(() => ensureServerEntry(dir), /cannot parse .*opencode\.jsonc/);
+      assert.equal(fs.readFileSync(filePath, "utf8"), seeded);
+    });
+  }
+});
+
+test("unrelated duplicate top-level keys are fine; only the edited key must be unique", () => {
+  withTempDir((dir) => {
+    const filePath = path.join(dir, "opencode.jsonc");
+    fs.writeFileSync(filePath, '{\n  "a": 1,\n  "a": 2,\n  "plugin": ["other"]\n}\n', "utf8");
+    const ensured = ensureServerEntry(dir);
+    assert.equal(ensured.changed, true);
+    const parsed = parseJsonTolerant(fs.readFileSync(filePath, "utf8"), filePath);
+    assert.equal(parsed.a, 2);
+    assert.deepEqual(parsed.plugin, ["other", "./plugins/oc-go-usage-display-v1/oc-go-usage-display.ts"]);
+  });
+});
+
+test("status targets from --config-dir are not forced", () => {
+  assert.equal(resolveStatusTargets(["--config-dir", "/x"]), null);
+  assert.equal(resolveStatusTargets([]), null);
+  assert.deepEqual(resolveStatusTargets(["--target", "opencode"]), ["opencode"]);
+  assert.deepEqual(resolveStatusTargets(["--target", "all"]), ["opencode", "kilo", "opencode-v2"]);
 });

@@ -21,13 +21,16 @@ import {
 try {
   const argv = guardArgs("remove");
   const targets = resolveRemoveTargets(argv);
-  preflightConfigs(targets.map((host) => ({ host, configDir: hostDirFromArgv(host, argv) })));
+  const preflight = preflightConfigs(
+    targets.map((host) => ({ host, configDir: hostDirFromArgv(host, argv) })),
+    { mode: "remove" },
+  );
 
   for (const host of targets) {
     const configDir = hostDirFromArgv(host, argv);
     const files = removePluginFiles(configDir, host);
-    const server = removeServerEntry(configDir, { host });
-    const tui = removeTuiEntry(configDir, host);
+    const server = removeServerEntry(configDir, { host, skipFiles: preflight.skippedFiles });
+    const tui = removeTuiEntry(configDir, host, { skipFiles: preflight.skippedFiles });
 
     console.log(`${host}: ${configDir}`);
     for (const fileName of files.removed) console.log(`removed plugin file: ${fileName}`);

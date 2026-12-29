@@ -12,6 +12,8 @@ import {
   checkHostInstall,
   describeHostInstall,
   exitWithError,
+  explicitTargetInfo,
+  fail,
   guardArgs,
   hostDirFromArgv,
   repoDirFromArgv,
@@ -24,7 +26,9 @@ try {
   let targets = resolveStatusTargets(argv);
 
   if (targets === null) {
-    targets = HOSTS.filter((host) => {
+    const info = explicitTargetInfo(argv);
+    const candidates = info !== null ? info.targets : [...HOSTS];
+    targets = candidates.filter((host) => {
       const report = describeHostInstall(host, hostDirFromArgv(host, argv));
       return (
         report.server.state !== "missing" ||
@@ -33,7 +37,14 @@ try {
         report.tui.entry
       );
     });
-    if (targets.length === 0) targets = ["opencode"];
+    if (targets.length === 0) {
+      if (info !== null && info.source === "dirs") {
+        fail(
+          `no installed plugin found for the hosts selected by --config-dir (${candidates.join(", ")}): ${hostDirFromArgv(candidates[0], argv)}`,
+        );
+      }
+      targets = ["opencode"];
+    }
   }
 
   const problems = [];
