@@ -324,11 +324,8 @@ export class TuiSession {
 // Poll the pane until the statusline and sidebar patterns both match. If the
 // host sidebar is not visible, toggle it (ctrl+x b) and retry: the key can be
 // swallowed while the TUI is still settling, so toggling is attempted
-// repeatedly until the sidebar appears (or the deadline passes). The grace
-// period starts at the first drawn frame, not at launch: a slow host can sit on
-// a blank pane for most of a minute, and toggles sent there are buffered, so the
-// whole budget is spent before there is a sidebar and it can end up hidden for
-// good. On timeout, throw with the last captured screen.
+// repeatedly until the sidebar appears (or the deadline passes). On timeout,
+// throw with the last captured screen.
 export async function waitForUsageSurfaces(
   session,
   { statusline, sidebar, timeoutMs = 150000, intervalMs = 500, toggleGraceMs = 10000, maxToggleAttempts = 8 },
