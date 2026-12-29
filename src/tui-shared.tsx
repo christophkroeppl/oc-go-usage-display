@@ -1063,13 +1063,15 @@ export function GoUsageBlock(props: {
 }
 
 // The compact statusline: one muted line next to the host's context readout.
+// A function child, not `<Show when={...}>`: this bundle is compiled by
+// esbuild's automatic JSX rather than Solid's compiler, so `when` is a plain
+// value evaluated once at mount and the line would never appear (or never
+// change, or never clear) after that. The accessor re-reads the snapshot on
+// every change instead.
 export function GoStatusline(props: { snapshot: () => UsageSnapshot | null }) {
-  return (
-    <Show when={props.snapshot()} fallback={null}>
-      {(snapshot) => {
-        if (isSnapshotEmpty(snapshot())) return null;
-        return <text>{formatStatusline(snapshot())}</text>;
-      }}
-    </Show>
-  );
+  return reactiveChild(() => {
+    const snapshot = props.snapshot();
+    if (snapshot === null || isSnapshotEmpty(snapshot)) return null;
+    return <text>{formatStatusline(snapshot)}</text>;
+  });
 }
