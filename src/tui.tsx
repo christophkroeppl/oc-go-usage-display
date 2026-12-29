@@ -293,23 +293,38 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   // when the band mounted and never again -- which is why the fold toggle used to
   // persist its new value and repaint nothing. A function child is re-evaluated
   // (`insertExpression`), so this is the only place a live condition can live.
+  // Both gates are boolean memos, as `KiloStatuslineSlot` does it. Reading
+  // the conditions directly in the function child made every one of their
+  // sources a dependency of the child itself -- including the host's
+  // session store, which the provider resolver reads through
+  // `state.session.get(...)`. A session-list change (a new session inserted
+  // into the host's sorted store) then re-ran the child, handed back a
+  // brand-new panel element, and remounted the whole block: the expanded
+  // models section collapsed under the user's cursor. Behind a boolean
+  // memo the child depends only on the memo's RESULT, which Solid does not
+  // re-notify when the recomputed value is unchanged -- the panel is built
+  // once and rebuilt only when visibility actually flips.
   function OpencodeSidebarSlot(props: { ctx: TuiSlotContext; sessionId: string }) {
-    return reactiveChild(() => {
-      if (props.sessionId.length === 0) return null;
-      if (api.route.current.name !== "session") return null;
-      if (collapse.isSidebarCollapsed()) return null;
-      if (!isGoUsageProvider(resolveActiveProviderId(props.sessionId))) return null;
-      return <GoSidebarPanel theme={props.ctx.theme} sessionId={props.sessionId} />;
-    });
+    const visible = createMemo(
+      () =>
+        props.sessionId.length > 0 &&
+        api.route.current.name === "session" &&
+        !collapse.isSidebarCollapsed() &&
+        isGoUsageProvider(resolveActiveProviderId(props.sessionId)),
+    );
+    return reactiveChild(() =>
+      visible() ? <GoSidebarPanel theme={props.ctx.theme} sessionId={props.sessionId} /> : null,
+    );
   }
 
   function OpencodeStatuslineSlot(props: { sessionId: string }) {
-    return reactiveChild(() => {
-      if (props.sessionId.length === 0) return null;
-      if (collapse.isStatuslineCollapsed()) return null;
-      if (!isGoUsageProvider(resolveActiveProviderId(props.sessionId))) return null;
-      return <GoStatusline snapshot={usageStore.snapshot} />;
-    });
+    const visible = createMemo(
+      () =>
+        props.sessionId.length > 0 &&
+        !collapse.isStatuslineCollapsed() &&
+        isGoUsageProvider(resolveActiveProviderId(props.sessionId)),
+    );
+    return reactiveChild(() => (visible() ? <GoStatusline snapshot={usageStore.snapshot} /> : null));
   }
 
   if (surfaces.sidebar) {

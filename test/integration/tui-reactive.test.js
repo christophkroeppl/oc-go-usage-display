@@ -95,6 +95,7 @@ async function bundleEntry(entry, outName, { withDefault = false } = {}) {
 const shared = await bundleEntry("src/tui-shared.tsx", "tui-shared.bundle.mjs");
 const { GoStatusline, testRender, jsx, createSignal } = shared;
 const kiloEntry = await bundleEntry("src/tui.kilo.tsx", "tui.kilo.bundle.mjs", { withDefault: true });
+const opencodeEntry = await bundleEntry("src/tui.tsx", "tui.bundle.mjs", { withDefault: true });
 
 function frameHas(setup, needle) {
   return setup.captureCharFrame().includes(needle);
@@ -777,5 +778,146 @@ test("B6: restricted applies even when the usage beside it is stale", async () =
   } finally {
     setup.renderer.destroy();
     for (const d of stub.disposers) await d();
+  }
+});
+
+// --- B7: the opencode slots must not rebuild on a session-list change ---
+//
+// The provider resolver reads `state.session.get(sessionID)`. Modelled here
+// the way the reviewer reproduced the collapse: a sorted-array store behind
+// a signal, so inserting a session that sorts earlier shifts every index
+// and re-notifies every reader. With the gate read in the slot's function
+// child, that insert rebuilt the panel element and the expanded models
+// section remounted collapsed. Behind the boolean memo, visibility is
+// unchanged and the panel -- and its fold state -- survives.
+
+test("B7: inserting a session into the sorted store does not collapse the expanded models section", async () => {
+  const { createSignal: ocSignal, testRender: ocTestRender, jsx: ocJsx } = opencodeEntry;
+  const [sessions, setSessions] = ocSignal([
+    { id: "ses_stub", model: { providerID: "opencode-go" } },
+  ]);
+  const messages = [
+    { id: "m1", sessionID: "ses_stub", role: "user" },
+    {
+      id: "m2",
+      sessionID: "ses_stub",
+      role: "assistant",
+      providerID: "opencode-go",
+      modelID: "mimo-v2.6-pro",
+      cost: 0.5,
+      tokens: { input: 800, output: 200, reasoning: 0, cache: { read: 0, write: 0 } },
+    },
+    {
+      id: "m3",
+      sessionID: "ses_stub",
+      role: "assistant",
+      providerID: "opencode-go",
+      modelID: "qwen3-max",
+      cost: 0.25,
+      tokens: { input: 400, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+    },
+  ];
+  const kv = new Map();
+  const slotRegistrations = [];
+  const disposers = [];
+  const api = {
+    kv: {
+      get(key, fallback) {
+        return kv.has(key) ? kv.get(key) : fallback;
+      },
+      set(key, value) {
+        kv.set(key, value);
+      },
+    },
+    slots: {
+      register(registration) {
+        slotRegistrations.push(registration);
+        return `slot-${slotRegistrations.length}`;
+      },
+    },
+    keymap: {
+      registerLayer() {
+        return () => {};
+      },
+    },
+    command: {
+      register() {
+        return () => {};
+      },
+    },
+    event: {
+      on() {
+        return () => {};
+      },
+    },
+    lifecycle: {
+      onDispose(fn) {
+        disposers.push(fn);
+        return () => {};
+      },
+    },
+    route: { current: { name: "session" } },
+    client: {
+      app: {
+        async log() {},
+      },
+    },
+    state: {
+      config: { model: "opencode-go/mimo-v2.6-pro" },
+      provider: [],
+      session: {
+        get(id) {
+          return sessions().find((s) => s.id === id);
+        },
+        messages() {
+          return messages;
+        },
+      },
+    },
+  };
+
+  await opencodeEntry.default.tui(api, { sidebar: true, statusline: true });
+  const registration = slotRegistrations.find((r) => "sidebar_content" in r.slots);
+  assert.ok(registration, "the sidebar slot must be registered");
+  const slot = registration.slots.sidebar_content;
+  const theme = makeFakeTheme(opencodeEntry.RGBA);
+  const setup = await ocTestRender(
+    () =>
+      ocJsx("box", {
+        flexDirection: "column",
+        children: slot({ theme }, { session_id: "ses_stub" }),
+      }),
+    { width: 52, height: 30 },
+  );
+  setup.renderer.start();
+  await setup.renderOnce();
+  try {
+    await setup.waitForFrame((f) => f.includes("Top Go models"));
+    // The expanded row carries the full (width-truncated) model name; the
+    // collapsed mix line carries only the short name ("mimo 67%").
+    assert.equal(frameHas(setup, "mimo-v2.6"), false, "collapsed at first: only the mix line, no full model rows");
+
+    const headerRow = setup.captureCharFrame().split("\n").findIndex((l) => l.includes("Top Go models"));
+    assert.ok(headerRow >= 0, "the models header is on screen");
+    await setup.mockMouse.click(1, headerRow);
+    await setup.waitForFrame((f) => f.includes("mimo-v2.6"));
+    assert.ok(frameHas(setup, "mimo-v2.6"), "expanded: the full model rows render");
+
+    // Insert a session that sorts BEFORE ses_stub, shifting the array the
+    // provider resolver reads through.
+    setSessions([
+      { id: "ses_aaa", model: { providerID: "opencode-go" } },
+      { id: "ses_stub", model: { providerID: "opencode-go" } },
+    ]);
+    await new Promise((r) => setTimeout(r, 150));
+    await setup.waitForVisualIdle();
+    assert.ok(
+      frameHas(setup, "mimo-v2.6"),
+      "the expanded section survives a session-list insert (a rebuild would remount it collapsed, leaving only the short mix line)",
+    );
+    assert.ok(frameHas(setup, "Go Usage"), "and the panel itself is still mounted");
+  } finally {
+    setup.renderer.destroy();
+    for (const d of disposers) await d();
   }
 });
