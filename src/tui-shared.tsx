@@ -58,7 +58,7 @@
 
 import type { JSX } from "@opentui/solid/jsx-runtime";
 import type { TuiTheme } from "@opencode-ai/plugin/tui";
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, createEffect, createMemo, createSignal } from "solid-js";
 import {
   GO_SHARE_LABEL_WIDTH,
   PLAN_LABEL_WIDTH,
@@ -880,15 +880,24 @@ export function readModelDisplayName(
 // ---------------------------------------------------------------------------
 
 // A `space-between` label/value row, the grammar the hosts' own panels use.
+// The texts are function children reading `theme.current` inside the
+// accessor: a live theme switch re-runs them and repaints fresh colours,
+// where a plain prop read at mount would keep the old palette for the life
+// of the row. Only these stateless leaves are reactive this way -- never a
+// foldable section or a whole panel, whose state a remount would lose.
 export function LabeledValueRow(props: { theme: TuiTheme; row: UsageRow }) {
   return (
     <box flexDirection="row" justifyContent="space-between">
-      <text fg={props.theme.current.textMuted} wrapMode="none">
-        {props.row.label}
-      </text>
-      <text fg={props.theme.current.textMuted} wrapMode="none">
-        {props.row.value}
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none">
+          {props.row.label}
+        </text>
+      ))}
+      {reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none">
+          {props.row.value}
+        </text>
+      ))}
     </box>
   );
 }
@@ -930,22 +939,26 @@ export function MeterBar(props: { theme: TuiTheme; percent: number; severity: Us
   const track = createMemo(() => 100 - fill());
   return (
     <box flexDirection="row" flexGrow={1} flexShrink={1} minWidth={MIN_METER_WIDTH}>
-      <Show when={fill() > 0}>
-        <box
-          flexGrow={fill()}
-          flexBasis={0}
-          flexShrink={0}
-          backgroundColor={meterColor(props.theme, props.severity)}
-        />
-      </Show>
-      <Show when={track() > 0}>
-        <box
-          flexGrow={track()}
-          flexBasis={0}
-          flexShrink={0}
-          backgroundColor={props.theme.current.backgroundElement}
-        />
-      </Show>
+      {reactiveChild(() =>
+        fill() > 0 ? (
+          <box
+            flexGrow={fill()}
+            flexBasis={0}
+            flexShrink={0}
+            backgroundColor={meterColor(props.theme, props.severity)}
+          />
+        ) : null,
+      )}
+      {reactiveChild(() =>
+        track() > 0 ? (
+          <box
+            flexGrow={track()}
+            flexBasis={0}
+            flexShrink={0}
+            backgroundColor={props.theme.current.backgroundElement}
+          />
+        ) : null,
+      )}
     </box>
   );
 }
@@ -974,22 +987,26 @@ export function GoPlanRow(props: { theme: TuiTheme; row: PlanRow }) {
             the same column on every row, so the separation is a layout fact and
             not something the label's own length may decide. */}
         <box width={PLAN_LABEL_WIDTH} marginRight={1} flexShrink={0} flexDirection="row">
-          <text fg={props.theme.current.textMuted} wrapMode="none">
-            {props.row.label}
-          </text>
+          {reactiveChild(() => (
+            <text fg={props.theme.current.textMuted} wrapMode="none">
+              {props.row.label}
+            </text>
+          ))}
         </box>
         <MeterBar theme={props.theme} percent={props.row.percent} severity={props.row.severity} />
-        <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
-          {formatPercentCell(props.row.percent)}
-        </text>
-      </box>
-      <Show when={props.row.reset}>
-        {(reset) => (
-          <text fg={props.theme.current.textMuted} wrapMode="none">
-            resets in {reset()}
+        {reactiveChild(() => (
+          <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
+            {formatPercentCell(props.row.percent)}
           </text>
-        )}
-      </Show>
+        ))}
+      </box>
+      {reactiveChild(() =>
+        props.row.reset === null ? null : (
+          <text fg={props.theme.current.textMuted} wrapMode="none">
+            resets in {props.row.reset}
+          </text>
+        ),
+      )}
     </box>
   );
 }
@@ -997,9 +1014,11 @@ export function GoPlanRow(props: { theme: TuiTheme; row: PlanRow }) {
 export function GoPlanSection(props: { theme: TuiTheme; rows: PlanRow[] }) {
   return (
     <box flexDirection="column">
-      <text fg={props.theme.current.text} wrapMode="none">
-        <b>{GO_PLAN_HEADING}</b>
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text} wrapMode="none">
+          <b>{GO_PLAN_HEADING}</b>
+        </text>
+      ))}
       <box flexDirection="column" paddingLeft={1}>
         <For each={props.rows}>
           {(row) => <GoPlanRow theme={props.theme} row={row} />}
@@ -1018,17 +1037,21 @@ export function SectionHeader(props: {
 }) {
   return (
     <box flexDirection="row" gap={1} flexShrink={0} onMouseDown={props.onToggle}>
-      <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
-        {reactiveChild(() => (props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH))}
-      </text>
-      <text fg={props.theme.current.text} wrapMode="none">
-        <b>
-          {reactiveChild(() => {
-            const count = props.count();
-            return count === null ? props.label : `${props.label} (${count})`;
-          })}
-        </b>
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
+          {props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH}
+        </text>
+      ))}
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text} wrapMode="none">
+          <b>
+            {(() => {
+              const count = props.count();
+              return count === null ? props.label : `${props.label} (${count})`;
+            })()}
+          </b>
+        </text>
+      ))}
     </box>
   );
 }
@@ -1077,14 +1100,18 @@ export function GoShareRow(props: { theme: TuiTheme; percent: number }) {
   return (
     <box flexDirection="row">
       <box width={GO_SHARE_LABEL_WIDTH} marginRight={1} flexShrink={0} flexDirection="row">
-        <text fg={props.theme.current.textMuted} wrapMode="none">
-          {INTEGRATED_GO_SHARE_LABEL}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.textMuted} wrapMode="none">
+            {INTEGRATED_GO_SHARE_LABEL}
+          </text>
+        ))}
       </box>
       <MeterBar theme={props.theme} percent={rounded} severity={meterSeverityForPercent(rounded)} />
-      <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
-        {formatPercentCell(rounded)}
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
+          {formatPercentCell(rounded)}
+        </text>
+      ))}
     </box>
   );
 }
@@ -1124,21 +1151,21 @@ export function GoUsageBlock(props: {
   const body = createMemo(() => {
     const snapshot = props.snapshot();
     if (snapshot === null) {
-      return (
+      return reactiveChild(() => (
         <text fg={props.theme.current.textMuted} wrapMode="none">
           Go loading…
         </text>
-      );
+      ));
     }
     // Rejected keys (and other unavailable snapshots) must surface a row
     // instead of a bare header with zero rows. The statusline stays hidden for
     // unavailable (isSnapshotEmpty -> null).
     if (snapshot.source === "unavailable") {
-      return (
+      return reactiveChild(() => (
         <text fg={props.theme.current.textMuted} wrapMode="none">
           Go n/a ({snapshot.apiError ?? "unavailable"})
         </text>
-      );
+      ));
     }
     // The per-row `resets in` suffix is dropped here: `resetLine` already prints
     // the plan's countdown under the header, and printing one countdown twice in
@@ -1148,13 +1175,16 @@ export function GoUsageBlock(props: {
     const planRows = buildPlanRows(snapshot).map((row) => ({ ...row, reset: null }));
     return (
       <box flexDirection="column">
-        <Show when={props.resetLine === undefined ? null : props.resetLine()}>
-          {(reset) => (
+        {reactiveChild(() => {
+          if (props.resetLine === undefined) return null;
+          const reset = props.resetLine();
+          if (reset === null) return null;
+          return (
             <text fg={props.theme.current.textMuted} wrapMode="none">
-              {reset().label} resets in {reset().text}
+              {reset.label} resets in {reset.text}
             </text>
-          )}
-        </Show>
+          );
+        })}
         <For each={planRows}>{(row) => <GoPlanRow theme={props.theme} row={row} />}</For>
       </box>
     );
@@ -1162,9 +1192,11 @@ export function GoUsageBlock(props: {
 
   return (
     <box flexDirection="column">
-      <text fg={props.theme.current.text}>
-        <b>Go Usage</b>
-      </text>
+      {reactiveChild(() => (
+        <text fg={props.theme.current.text}>
+          <b>Go Usage</b>
+        </text>
+      ))}
       {reactiveChild(body)}
     </box>
   );

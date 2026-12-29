@@ -413,27 +413,33 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     const isGo = props.group.providerID === GO_PROVIDER_ID;
     return (
       <box flexDirection="column" gap={1}>
-        <text fg={props.theme.current.text} wrapMode="none">
-          {props.group.providerName}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.text} wrapMode="none">
+            {props.group.providerName}
+          </text>
+        ))}
         <Show when={isGo && props.planRows.length > 0}>
           <GoPlanSection theme={props.theme} rows={props.planRows} />
         </Show>
         <Show when={shouldRenderModelsHeader(props.group.models)}>
           <box flexDirection="row" gap={1}>
             <box width={1} flexShrink={0} />
-            <text flexGrow={1} minWidth={0} fg={props.theme.current.textMuted} wrapMode="none">
-              Model
-            </text>
+            {reactiveChild(() => (
+              <text flexGrow={1} minWidth={0} fg={props.theme.current.textMuted} wrapMode="none">
+                Model
+              </text>
+            ))}
             <box
               width={KILO_STEPS_COLUMN_WIDTH}
               flexDirection="row"
               flexShrink={0}
               justifyContent="flex-end"
             >
-              <text fg={props.theme.current.textMuted} wrapMode="none">
-                Steps
-              </text>
+              {reactiveChild(() => (
+                <text fg={props.theme.current.textMuted} wrapMode="none">
+                  Steps
+                </text>
+              ))}
             </box>
             {reactiveChild(() =>
               props.showCost() ? (
@@ -492,18 +498,22 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     return (
       <box flexDirection="column" gap={1}>
         <box flexDirection="row" gap={1} flexShrink={0} onMouseDown={props.onToggle}>
-          <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
-            {reactiveChild(() => (props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH))}
-          </text>
-          <box flexGrow={1} minWidth={0} overflow="hidden">
-            <text fg={props.theme.current.text} wrapMode="none">
-              <b>
-                {modelDisplayName(
-                  readModelDisplayName(api, props.model.providerID, props.model.modelID),
-                  props.model.modelID,
-                )}
-              </b>
+          {reactiveChild(() => (
+            <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
+              {props.expanded() ? SIDEBAR_EXPANDED_GLYPH : SIDEBAR_COLLAPSED_GLYPH}
             </text>
+          ))}
+          <box flexGrow={1} minWidth={0} overflow="hidden">
+            {reactiveChild(() => (
+              <text fg={props.theme.current.text} wrapMode="none">
+                <b>
+                  {modelDisplayName(
+                    readModelDisplayName(api, props.model.providerID, props.model.modelID),
+                    props.model.modelID,
+                  )}
+                </b>
+              </text>
+            ))}
           </box>
           <box
             width={KILO_STEPS_COLUMN_WIDTH}
@@ -511,9 +521,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
             flexShrink={0}
             justifyContent="flex-end"
           >
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {formatUsageCount(props.model.steps)}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none">
+                {formatUsageCount(props.model.steps)}
+              </text>
+            ))}
           </box>
           {reactiveChild(() =>
             props.showCost() ? (
@@ -584,9 +596,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       return (
         <box flexDirection="column" gap={1} paddingTop={1}>
           <Show when={models.length === 0}>
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {MODELS_EMPTY_LABEL}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none">
+                {MODELS_EMPTY_LABEL}
+              </text>
+            ))}
           </Show>
           <For each={groups}>
             {(group) => (
@@ -727,11 +741,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     const tokenBody = () => {
       const data = usage();
       if (data === null) {
-        return (
+        return reactiveChild(() => (
           <text fg={props.theme.current.textMuted} wrapMode="none">
             {loadFailed() ? INTEGRATED_UNAVAILABLE_LABEL : INTEGRATED_LOADING_LABEL}
           </text>
-        );
+        ));
       }
       return (
         <box flexDirection="column">

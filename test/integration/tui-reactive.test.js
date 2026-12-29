@@ -679,6 +679,89 @@ test("B6: a missing or failing visibility probe shows cost and never wipes usage
   }
 });
 
+test("B5: a live theme change repaints leaves, preserves fold state, and keeps header clicks working", async () => {
+  const { CollapsibleSection, LabeledValueRow, MeterBar, GoPlanRow, GoShareRow, RGBA: SharedRGBA } = shared;
+  const palettes = [
+    { text: "#ffffff", muted: "#808080", bgElem: "#111111", error: "#ff0000", warning: "#ffa500" },
+    { text: "#00ff00", muted: "#0000ff", bgElem: "#222222", error: "#ffffff", warning: "#123456" },
+  ];
+  const [paletteIdx, setPaletteIdx] = createSignal(0);
+  const theme = {
+    get current() {
+      const p = palettes[paletteIdx()];
+      return {
+        text: SharedRGBA.fromHex(p.text),
+        textMuted: SharedRGBA.fromHex(p.muted),
+        backgroundElement: SharedRGBA.fromHex(p.bgElem),
+        error: SharedRGBA.fromHex(p.error),
+        warning: SharedRGBA.fromHex(p.warning),
+      };
+    },
+  };
+  const [expanded, setExpanded] = createSignal(true);
+  const setup = await renderNode(
+    () =>
+      jsx("box", {
+        flexDirection: "column",
+        children: [
+          CollapsibleSection({
+            theme,
+            label: "Models",
+            count: () => 2,
+            expanded,
+            onToggle: () => setExpanded((v) => !v),
+            body: () =>
+              jsx("box", {
+                flexDirection: "column",
+                children: LabeledValueRow({ theme, row: { label: "Input", value: "100" } }),
+              }),
+          }),
+          MeterBar({ theme, percent: 50, severity: "muted" }),
+          GoPlanRow({ theme, row: { label: "5h", percent: 42, severity: "muted", reset: null } }),
+          GoShareRow({ theme, percent: 25 }),
+        ],
+      }),
+    { width: 64, height: 16 },
+  );
+  const fgOf = (needle) => {
+    for (const line of setup.captureSpans().lines) {
+      for (const span of line.spans) {
+        if (span.text.includes(needle)) return span.fg.toInts().join(",");
+      }
+    }
+    return null;
+  };
+  const bgPresent = (hex) => {
+    const want = SharedRGBA.fromHex(hex).toInts().join(",");
+    return setup.captureSpans().lines.some((line) => line.spans.some((s) => s.bg.toInts().join(",") === want && s.width > 0));
+  };
+  try {
+    await setup.waitForFrame((f) => f.includes("Input") && f.includes("Go share"));
+    await setup.waitFor(async () => fgOf("Models") === SharedRGBA.fromHex(palettes[0].text).toInts().join(","));
+    assert.equal(fgOf("Input"), SharedRGBA.fromHex(palettes[0].muted).toInts().join(","), "palette A muted on the row label");
+    assert.equal(fgOf("5h"), SharedRGBA.fromHex(palettes[0].muted).toInts().join(","), "palette A muted on the plan label");
+    assert.ok(bgPresent(palettes[0].muted), "palette A meter fill present");
+
+    setPaletteIdx(1);
+    await setup.waitFor(async () => fgOf("Models") === SharedRGBA.fromHex(palettes[1].text).toInts().join(","));
+    assert.equal(fgOf("Input"), SharedRGBA.fromHex(palettes[1].muted).toInts().join(","), "palette B muted after the switch");
+    assert.equal(fgOf("Go share"), SharedRGBA.fromHex(palettes[1].muted).toInts().join(","), "share label follows too");
+    assert.ok(bgPresent(palettes[1].muted), "palette B meter fill after the switch");
+    assert.ok(frameHas(setup, "Input"), "fold state preserved across the theme change: body still expanded");
+
+    // The header click handler still works after repainting leaves.
+    const headerRow = setup.captureCharFrame().split("\n").findIndex((l) => l.includes("Models"));
+    assert.ok(headerRow >= 0);
+    await setup.mockMouse.click(1, headerRow);
+    await setup.waitForFrame((f) => !f.includes("Input"));
+    await setup.mockMouse.click(1, headerRow);
+    await setup.waitForFrame((f) => f.includes("Input"));
+    assert.equal(fgOf("Input"), SharedRGBA.fromHex(palettes[1].muted).toInts().join(","), "repainted on return, still palette B");
+  } finally {
+    setup.renderer.destroy();
+  }
+});
+
 test("B6: restricted applies even when the usage beside it is stale", async () => {
   const stub = makeKiloStubApi();
   const { setup } = await mountIntegratedPanelKilo(stub);

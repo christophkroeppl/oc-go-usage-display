@@ -152,17 +152,21 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
     );
     return (
       <box flexDirection="row" gap={1} flexShrink={0}>
-        <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
-          {name()}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.text} wrapMode="none" flexShrink={0}>
+            {name()}
+          </text>
+        ))}
         <MeterBar
           theme={props.theme}
           percent={props.model.share}
           severity={meterSeverityForPercent(rounded())}
         />
-        <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
-          {formatPercentCell(rounded())}
-        </text>
+        {reactiveChild(() => (
+          <text fg={props.theme.current.textMuted} wrapMode="none" flexShrink={0}>
+            {formatPercentCell(rounded())}
+          </text>
+        ))}
       </box>
     );
   }
@@ -192,15 +196,19 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       ),
     );
 
+    function FooterLine(props: { theme: TuiTheme; line: string }) {
+      return reactiveChild(() => (
+        <text fg={props.theme.current.textMuted} wrapMode="none">
+          {props.line}
+        </text>
+      ));
+    }
+
     const body = () => (
       <box flexDirection="column" paddingTop={1} paddingLeft={2}>
         <For each={rows()}>{(model) => <WeightedModelRow theme={props.theme} model={model} />}</For>
         <For each={buildGoModelFooters(weights())}>
-          {(line) => (
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {line}
-            </text>
-          )}
+          {(line) => <FooterLine theme={props.theme} line={line} />}
         </For>
       </box>
     );
@@ -220,12 +228,16 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
       if (weights().goModels === 0) {
         return (
           <box flexDirection="column">
-            <text fg={props.theme.current.text} wrapMode="none">
-              <b>{TOP_GO_MODELS_LABEL}</b>
-            </text>
-            <text fg={props.theme.current.textMuted} wrapMode="none">
-              {MODELS_EMPTY_LABEL}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.text} wrapMode="none">
+                <b>{TOP_GO_MODELS_LABEL}</b>
+              </text>
+            ))}
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none">
+                {MODELS_EMPTY_LABEL}
+              </text>
+            ))}
           </box>
         );
       }
@@ -240,9 +252,11 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
             body={body}
           />
           <Show when={!isExpanded()}>
-            <text fg={props.theme.current.textMuted} wrapMode="none" paddingLeft={2}>
-              {reactiveChild(mix)}
-            </text>
+            {reactiveChild(() => (
+              <text fg={props.theme.current.textMuted} wrapMode="none" paddingLeft={2}>
+                {mix()}
+              </text>
+            ))}
           </Show>
         </box>
       );
