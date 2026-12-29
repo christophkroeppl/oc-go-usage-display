@@ -144,7 +144,7 @@ import {
   GoStatusline,
   GoUsageBlock,
   LabeledValueRow,
-  applyHostPanelEnabled,
+  syncHostPanelOwnership,
   createCollapseState,
   createUsageStore,
   logUsageError,
@@ -204,15 +204,20 @@ function resolveSidebarMode(options: PluginOptions | undefined, api: TuiPluginAp
 // Integrated mode retires the host's token-usage panel instead of drawing beside
 // it, so that panel has to go -- and come back when we stop replacing it.
 // Standalone mode never touches it. The switch itself lives in
-// `./tui-shared.jsx` (`applyHostPanelEnabled`), which is where the e2e-free tests
+// `./tui-shared.jsx` (`syncHostPanelOwnership`), which is where the e2e-free tests
 // reach it: the band that decides ownership cannot be mounted without a renderer,
 // so a test could otherwise only exercise this by booting the host.
 //
 // The argument is the desired end state, not the mode, and it comes from
 // `hostUsagePanelEnabled` -- so every path into the switch agrees by construction,
-// and none of them can retire a panel they are not filling.
+// and none of them can retire a panel they are not filling. The wrapper also
+// owns the persisted "we retired it" claim, which is what stops the switch
+// from overriding a user who disabled the panel themselves -- and what lets
+// init/dispose put the panel back when this plugin is gone entirely. A panel
+// the user turned off themselves stays off: only a retirement we recorded
+// (or, by migration, an unrecorded one from an older version) is restored.
 function applyHostUsagePanel(api: TuiPluginApi, wantEnabled: boolean): Promise<boolean> {
-  return applyHostPanelEnabled(api, KILO_USAGE_PANEL_PLUGIN_ID, wantEnabled);
+  return syncHostPanelOwnership(api, KILO_USAGE_PANEL_PLUGIN_ID, wantEnabled);
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +284,18 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   const surfaces = resolveSurfaceSelection(options as DisplayOptions | undefined, api, HOST);
   const usageStore = createUsageStore(api, HOST);
   const collapse = createCollapseState(api);
+
+  // With the sidebar surface off we never register the band, so the band's
+  // ownership effect can never run -- and an older session (or an older
+  // version of this plugin) may have left Kilo's panel retired with our
+  // claim on it. Restore it now, through the same wrapper the band uses:
+  // a panel the user turned off themselves stays off. Fire-and-forget: the
+  // wrapper never rejects, and init must not block on the host's switch.
+  if (!surfaces.sidebar) {
+    void applyHostUsagePanel(api, true).catch(() => {
+      // The wrapper already logs switch failures; this guards a regression.
+    });
+  }
   // A signal, not a `let`: the host invokes a slot renderer exactly once per
   // mount, so a mode read inside the slot body would stay latched for the life of
   // the band and the toggle command would only take effect on the next start. Both
@@ -914,7 +931,7 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
   }
 
   try {
-    api.lifecycle.onDispose(() => {
+    api.lifecycle.onDispose(async () => {
       // Each teardown step is isolated: one throwing unsubscribe must not
       // prevent the rest (or leak into the host's dispose pass).
       if (pollTimer !== null) {
@@ -930,6 +947,23 @@ async function initializeTui(api: TuiPluginApi, options: PluginOptions | undefin
         } catch {
           // noop
         }
+      }
+      // Last, put Kilo's panel back if it is off because of us. Dispose is
+      // the one path the band's ownership effect cannot cover: after this
+      // runs there is no band left to notice, and a persisted deactivate
+      // would otherwise outlive the plugin (disable/uninstall, or turning
+      // the sidebar surface off in config and restarting). The wrapper
+      // reads and switches synchronously up to the host's own activate
+      // call, never rejects, and only activates a panel our claim says we
+      // retired -- a panel the user disabled themselves is left alone.
+      // Returning the promise lets a host that awaits dispose callbacks
+      // wait for the switch to land; one that does not still gets the
+      // synchronous first step.
+      try {
+        await applyHostUsagePanel(api, true);
+      } catch {
+        // The wrapper swallows and logs its own failures; dispose must not
+        // reject into the host's shutdown pass either way.
       }
     });
   } catch {

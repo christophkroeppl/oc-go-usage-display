@@ -93,6 +93,7 @@ async function bundleEntry(entry, outName, { withDefault = false } = {}) {
 
 const shared = await bundleEntry("src/tui-shared.tsx", "tui-shared.bundle.mjs");
 const { GoStatusline, testRender, jsx, createSignal } = shared;
+const kiloEntry = await bundleEntry("src/tui.kilo.tsx", "tui.kilo.bundle.mjs", { withDefault: true });
 
 function frameHas(setup, needle) {
   return setup.captureCharFrame().includes(needle);
@@ -133,5 +134,302 @@ test("GoStatusline appears when a snapshot arrives after mount, updates, and cle
     assert.equal(frameHas(setup, "Go 5h"), false, "and a null snapshot keeps it clear");
   } finally {
     setup.renderer.destroy();
+  }
+});
+
+// --- B2+B3: host-panel ownership (`syncHostPanelOwnership`) ---
+//
+// The Kilo band retires the host's token-usage panel through a persisted
+// deactivate. Without a record of WHO switched it off, that deactivate
+// outlives the plugin: disabling/uninstalling us, or running with
+// `KILO_OC_GO_SIDEBAR=0`, used to leave Kilo's panel off for good -- and
+// while we WERE running, the band switched the panel back on whenever we
+// stopped owning it, overriding a user who had disabled it themselves.
+// The wrapper's KV claim (`host_usage_panel_retired`) separates the two.
+
+const PANEL_ID = "internal:kilo-sidebar-usage";
+const RETIRED_KEY = "host_usage_panel_retired";
+const { syncHostPanelOwnership } = shared;
+
+function makePanelStub({ enabled = true, flag = undefined, listThrows = false } = {}) {
+  const kv = new Map();
+  if (flag !== undefined) kv.set(RETIRED_KEY, flag);
+  const events = [];
+  const state = { enabled };
+  const api = {
+    kv: {
+      get(key, fallback) {
+        return kv.has(key) ? kv.get(key) : fallback;
+      },
+      set(key, value) {
+        events.push(`kv:${key}=${String(value)}`);
+        kv.set(key, value);
+      },
+    },
+    client: { app: { async log() {} } },
+    plugins: {
+      list() {
+        if (listThrows) throw new Error("no plugin registry");
+        return [{ id: PANEL_ID, enabled: state.enabled, active: state.enabled }];
+      },
+      async activate(id) {
+        events.push("activate");
+        assert.equal(id, PANEL_ID);
+        state.enabled = true;
+        return true;
+      },
+      async deactivate(id) {
+        events.push("deactivate");
+        assert.equal(id, PANEL_ID);
+        state.enabled = false;
+        return true;
+      },
+    },
+  };
+  return { api, kv, events, state };
+}
+
+test("ownership: wanting off claims the panel BEFORE we switch it, and only then", async () => {
+  const stub = makePanelStub({ enabled: true });
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  assert.equal(nowEnabled, false, "the panel is off afterwards");
+  assert.equal(stub.state.enabled, false);
+  assert.equal(stub.kv.get(RETIRED_KEY), true, "we recorded the retirement as ours");
+  assert.deepStrictEqual(
+    stub.events,
+    [`kv:${RETIRED_KEY}=true`, "deactivate"],
+    "the claim lands first, so a crash between claim and switch is retried by the next sync",
+  );
+
+  stub.events.length = 0;
+  await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  assert.deepStrictEqual(stub.events, [], "already off and claimed: nothing left to do");
+});
+
+test("ownership: wanting on restores only a panel we retired, then clears the claim", async () => {
+  const stub = makePanelStub({ enabled: false, flag: true });
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  assert.equal(nowEnabled, true);
+  assert.equal(stub.state.enabled, true, "our retirement is undone");
+  assert.equal(stub.kv.get(RETIRED_KEY), false, "and the claim is cleared");
+  assert.deepStrictEqual(
+    stub.events,
+    ["activate", `kv:${RETIRED_KEY}=false`],
+    "the clear lands after the switch, so a crash in between is cleared by the next sync",
+  );
+});
+
+test("ownership: a panel the user turned off themselves is never switched back on", async () => {
+  const stub = makePanelStub({ enabled: false, flag: false });
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  assert.equal(nowEnabled, false);
+  assert.equal(stub.state.enabled, false, "flag=false means the user chose this; respect it");
+  assert.equal(stub.kv.has(RETIRED_KEY) === false, false);
+  assert.equal(stub.kv.get(RETIRED_KEY), false, "the user's choice stays recorded as theirs");
+  assert.deepStrictEqual(stub.events, [], "no switch, no claim write");
+
+  // And if we later retire a panel the user had turned back on, that
+  // transition is ours to claim from that moment.
+  stub.state.enabled = true;
+  await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  assert.equal(stub.kv.get(RETIRED_KEY), true);
+  assert.deepStrictEqual(stub.events, [`kv:${RETIRED_KEY}=true`, "deactivate"]);
+});
+
+test("ownership migration: no flag + panel off is an older version's retirement, treat as ours", async () => {
+  const stub = makePanelStub({ enabled: false, flag: undefined });
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  assert.equal(nowEnabled, true, "absent flag + off panel: restore, do not strand the user");
+  assert.equal(stub.state.enabled, true);
+  assert.equal(stub.kv.get(RETIRED_KEY), false);
+});
+
+test("ownership migration: no flag + panel on writes false and switches nothing", async () => {
+  const stub = makePanelStub({ enabled: true, flag: undefined });
+  const nowEnabled = await syncHostPanelOwnership(stub.api, PANEL_ID, true);
+  assert.equal(nowEnabled, true);
+  assert.deepStrictEqual(stub.events, [`kv:${RETIRED_KEY}=false`], "panel already on: just record that nobody retired it");
+});
+
+test("ownership migration: no flag + panel off + wanting off adopts the claim without switching", async () => {
+  const stub = makePanelStub({ enabled: false, flag: undefined });
+  await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  assert.equal(stub.kv.get(RETIRED_KEY), true, "adopted, so a later want-on restores it");
+  assert.deepStrictEqual(stub.events, [`kv:${RETIRED_KEY}=true`]);
+});
+
+test("ownership: an unreadable panel state switches nothing and writes no flag", async () => {
+  const stub = makePanelStub({ enabled: false, flag: undefined, listThrows: true });
+  assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, true), false);
+  assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, false), false);
+  assert.deepStrictEqual(stub.events, [], "unknown is not off: claiming or restoring on a guess is how panels vanish");
+  assert.equal(stub.kv.has(RETIRED_KEY), false);
+});
+
+test("ownership: a failed deactivate keeps the claim, so the next sync retries the switch", async () => {
+  const stub = makePanelStub({ enabled: true });
+  stub.api.plugins.deactivate = async () => {
+    stub.events.push("deactivate");
+    throw new Error("deactivate refused");
+  };
+  assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, false), true, "panel is still on");
+  assert.equal(stub.kv.get(RETIRED_KEY), true, "but the claim stands: this switch is ours to finish");
+
+  stub.api.plugins.deactivate = async () => {
+    stub.events.push("deactivate");
+    stub.state.enabled = false;
+    return true;
+  };
+  await syncHostPanelOwnership(stub.api, PANEL_ID, false);
+  assert.equal(stub.state.enabled, false);
+});
+
+// --- B2 at the entry boundary: init with the sidebar off, and onDispose ---
+
+function makeKiloStubApi({ panelEnabled = true, flag = undefined } = {}) {
+  const kv = new Map();
+  if (flag !== undefined) kv.set(RETIRED_KEY, flag);
+  const state = { panelEnabled };
+  const slotRegistrations = [];
+  const disposers = [];
+  const logs = [];
+  const api = {
+    kv: {
+      get(key, fallback) {
+        return kv.has(key) ? kv.get(key) : fallback;
+      },
+      set(key, value) {
+        kv.set(key, value);
+      },
+    },
+    slots: {
+      register(registration) {
+        slotRegistrations.push(registration);
+        return `slot-${slotRegistrations.length}`;
+      },
+    },
+    keymap: {
+      registerLayer() {
+        return () => {};
+      },
+    },
+    command: {
+      register() {
+        return () => {};
+      },
+    },
+    event: {
+      on() {
+        return () => {};
+      },
+    },
+    lifecycle: {
+      onDispose(fn) {
+        disposers.push(fn);
+        return () => {};
+      },
+    },
+    plugins: {
+      list() {
+        return [{ id: PANEL_ID, enabled: state.panelEnabled, active: state.panelEnabled }];
+      },
+      async activate() {
+        state.panelEnabled = true;
+        return true;
+      },
+      async deactivate() {
+        state.panelEnabled = false;
+        return true;
+      },
+    },
+    route: { current: { name: "session" } },
+    client: {
+      app: {
+        async log(entry) {
+          logs.push(entry);
+        },
+      },
+      kilocode: {
+        async sessionModelUsage() {
+          return {
+            data: {
+              sessionIDs: ["ses_stub"],
+              totals: { steps: 0, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
+              models: [],
+            },
+            error: undefined,
+          };
+        },
+      },
+      session: {
+        async visibility() {
+          return { data: { status: "visible" }, error: undefined };
+        },
+      },
+    },
+    state: {
+      config: { model: "opencode-go/mimo-v2.6-pro" },
+      provider: [],
+      session: {
+        get: () => undefined,
+        messages: () => [],
+      },
+    },
+  };
+  return { api, kv, state, slotRegistrations, disposers, logs };
+}
+
+const settle = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+test("kilo init with the sidebar surface off restores a panel we retired", async () => {
+  const stub = makeKiloStubApi({ panelEnabled: false, flag: true });
+  try {
+    await kiloEntry.default.tui(stub.api, { sidebar: false, statusline: true, sidebar_mode: "integrated" });
+    await settle();
+    assert.equal(stub.state.panelEnabled, true, "no band of ours will ever run, so init must hand the panel back");
+    assert.equal(stub.kv.get(RETIRED_KEY), false, "and clear the claim");
+    assert.equal(
+      stub.slotRegistrations.some((r) => "sidebar_content" in r.slots),
+      false,
+      "the sidebar surface really is off",
+    );
+  } finally {
+    for (const dispose of stub.disposers) await dispose();
+  }
+});
+
+test("kilo init with the sidebar surface off leaves a user-disabled panel off", async () => {
+  const stub = makeKiloStubApi({ panelEnabled: false, flag: false });
+  try {
+    await kiloEntry.default.tui(stub.api, { sidebar: false, statusline: true, sidebar_mode: "integrated" });
+    await settle();
+    assert.equal(stub.state.panelEnabled, false, "flag=false is the user's own choice, not ours to undo");
+  } finally {
+    for (const dispose of stub.disposers) await dispose();
+  }
+});
+
+test("kilo onDispose restores a panel we retired, and only ours", async () => {
+  const ours = makeKiloStubApi({ panelEnabled: false, flag: true });
+  try {
+    await kiloEntry.default.tui(ours.api, { sidebar: true, statusline: true, sidebar_mode: "integrated" });
+    assert.equal(ours.disposers.length, 1);
+    await ours.disposers[0]();
+    assert.equal(ours.state.panelEnabled, true, "dispose is the last chance to hand the band back");
+    assert.equal(ours.kv.get(RETIRED_KEY), false);
+  } finally {
+    for (const dispose of ours.disposers) await dispose();
+  }
+
+  const theirs = makeKiloStubApi({ panelEnabled: false, flag: false });
+  try {
+    await kiloEntry.default.tui(theirs.api, { sidebar: true, statusline: true, sidebar_mode: "integrated" });
+    await theirs.disposers[0]();
+    assert.equal(theirs.state.panelEnabled, false, "a user-disabled panel stays disabled through our dispose");
+    assert.equal(theirs.kv.get(RETIRED_KEY), false);
+  } finally {
+    for (const dispose of theirs.disposers) await dispose();
   }
 });

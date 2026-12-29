@@ -672,6 +672,33 @@ export function currentHostPanelEnabled(api: HostPanelSwitchApi, pluginId: strin
   }
 }
 
+// Switch a host panel now, without reading its state first. Returns whether
+// the switch was accepted; every failure is logged through the host, never
+// thrown.
+async function switchHostPanel(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  wantEnabled: boolean,
+): Promise<boolean> {
+  try {
+    const applied = await (wantEnabled
+      ? api.plugins.activate(pluginId)
+      : api.plugins.deactivate(pluginId));
+    if (applied === true) return true;
+    await logUsageError(
+      api,
+      `Could not ${wantEnabled ? "enable" : "disable"} the host's ${pluginId} panel`,
+    );
+    return false;
+  } catch (error) {
+    await logUsageError(
+      api,
+      `Host ${pluginId} panel switch failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
 // Put a host panel into `wantEnabled`, which is the runtime form of the
 // `plugin_enabled` map in a `tui.json` and is what makes the switch survive a
 // restart. Returns whether the panel is now in the requested state.
@@ -692,19 +719,100 @@ export async function applyHostPanelEnabled(
   try {
     const current = currentHostPanelEnabled(api, pluginId);
     if (current === wantEnabled) return true;
-    const applied = await (wantEnabled
-      ? api.plugins.activate(pluginId)
-      : api.plugins.deactivate(pluginId));
-    if (applied === true) return true;
-    await logUsageError(
-      api,
-      `Could not ${wantEnabled ? "enable" : "disable"} the host's ${pluginId} panel`,
-    );
-    return false;
+    return await switchHostPanel(api, pluginId, wantEnabled);
   } catch (error) {
     await logUsageError(
       api,
       `Host ${pluginId} panel switch failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
+// `true` in `api.kv` while the host panel is off because WE switched it off.
+// This is what separates "we retired it, put it back when we stop filling the
+// band" from "the user turned it off themselves, leave it alone" -- without
+// it, an older version's deactivate (which persists in the host's
+// `plugin_enabled` map) outlived the plugin that made it.
+export const KV_HOST_PANEL_RETIRED_KEY = "host_usage_panel_retired";
+
+// The persisted claim, or `null` when no usable value is stored. `null` is
+// the migration state: versions before this key existed retired the panel
+// with no record, so an absent flag next to an off panel is read as our own
+// doing (and adopted), never as the user's choice.
+function readHostPanelRetiredFlag(api: HostPanelSwitchApi): boolean | null {
+  try {
+    const value: unknown = api.kv.get(KV_HOST_PANEL_RETIRED_KEY, undefined);
+    return value === true || value === false ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeHostPanelRetiredFlag(api: HostPanelSwitchApi, retired: boolean): void {
+  try {
+    api.kv.set(KV_HOST_PANEL_RETIRED_KEY, retired);
+  } catch {
+    // Best-effort persistence: the next sync re-reads the panel state and
+    // repairs the flag from it (see the ordering notes below).
+  }
+}
+
+// Drive the host panel to `wantEnabled` while owning the claim in
+// `KV_HOST_PANEL_RETIRED_KEY`. Returns whether the panel is now enabled --
+// for `wantEnabled: false` that is `false` exactly when it is off, including
+// when it was already off and we merely adopted the claim.
+//
+// The rules, all of which the integration tier pins:
+//   - We claim the panel only on an on->off transition WE make: the flag is
+//     written BEFORE the deactivate, so a crash in between leaves
+//     flag=true + panel=on, which the next sync simply retires again.
+//   - Already off + wanting off: claim nothing unless the flag is absent
+//     (migration: an older version retired it unrecorded, so adopt it).
+//     Flag=false there means the user disabled it themselves; flag=true
+//     means it is still our retirement. Either way nothing switches.
+//   - Wanting on + already on: clear the flag (including writing `false`
+//     for the absent migration case, where the panel being on proves no
+//     older version left it retired).
+//   - Wanting on + off + flag=false: the user chose that. Leave it off.
+//   - Wanting on + off + flag=true or absent: it is (or migration says it
+//     was) ours, so switch it back on and only then clear the flag -- a
+//     crash in between leaves flag=true + panel=on, which the next sync
+//     clears without touching the panel.
+//   - Panel state unreadable (`currentHostPanelEnabled` is null): switch
+//     nothing and write no flag. Guessing here is how a panel gets claimed
+//     or restored on a host that never had it.
+export async function syncHostPanelOwnership(
+  api: HostPanelSwitchApi,
+  pluginId: string,
+  wantEnabled: boolean,
+): Promise<boolean> {
+  try {
+    const current = currentHostPanelEnabled(api, pluginId);
+    if (current === null) return false;
+    const retired = readHostPanelRetiredFlag(api);
+
+    if (!wantEnabled) {
+      if (current) {
+        writeHostPanelRetiredFlag(api, true);
+        return !(await switchHostPanel(api, pluginId, false));
+      }
+      if (retired === null) writeHostPanelRetiredFlag(api, true);
+      return false;
+    }
+
+    if (current) {
+      if (retired !== false) writeHostPanelRetiredFlag(api, false);
+      return true;
+    }
+    if (retired === false) return false;
+    const switched = await switchHostPanel(api, pluginId, true);
+    if (switched) writeHostPanelRetiredFlag(api, false);
+    return switched;
+  } catch (error) {
+    await logUsageError(
+      api,
+      `Host ${pluginId} panel ownership sync failed: ${error instanceof Error ? error.message : String(error)}`,
     );
     return false;
   }

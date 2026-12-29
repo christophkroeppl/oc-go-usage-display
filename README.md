@@ -238,6 +238,14 @@ So a session on another provider never loses its token readout, and folding the
 block away hands the band over rather than leaving a hole. It follows the model
 live: pick a different provider and the sidebar follows, with no restart.
 
+One registry we record ourselves: we only switch Kilo's panel back on when we
+were the ones who switched it off (`host_usage_panel_retired` in the plugin's
+kv store). If you turned Kilo's `Token Usage` panel off yourself — in Kilo's
+own plugin settings — we leave it off, in every mode, unless you turn it back
+on there. The panel comes back on its own when the band stops being ours:
+switching provider, folding the block, disabling the sidebar surface, or
+disposing the plugin all restore it when (and only when) we retired it.
+
 Why a non-Go session defers rather than being replaced: the integrated panel is a
 **fork** of Kilo's, not an extension of it — Kilo's panel cannot be extended from
 a plugin (its band has no sub-slots, and the slot registry is not reachable), so
@@ -399,3 +407,9 @@ Removes the plugin files (including v2's discovered package directory) and the
 server + `tui.json`/`plugins` entries from every installed host (`--target` or
 `--config-dir`/`--kilo-config-dir` narrows it). Secrets are never touched: env
 vars, `auth.json`, and `oc-go-usage-display.json` stay in place.
+
+On Kilo, uninstalling while integrated mode has retired the host's
+`Token Usage` panel leaves that panel off unless Kilo runs the plugin's
+dispose path first. If it stays off, re-enable it yourself in Kilo's plugin
+settings (`internal:kilo-sidebar-usage`) — or delete its `plugin_enabled`
+entry from `tui.json`.
