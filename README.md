@@ -127,8 +127,10 @@ command; lists exactly what it accepts).
 
 Three axes, all defaulting to on/integrated. Each is a command in the palette,
 persisted per surface, and it applies to whichever sidebar mode is active. The
-palette layer is opencode v1 and Kilo; the v2 entry has no commands yet, so its
-two surfaces stay on (the shared collapse state is still read).
+palette layer is opencode v1 and Kilo; the v2 entry has no commands, so its
+surfaces are steered by the env vars below (a persisted `display` choice is
+ignored there, since no v2 command could undo it; the shared collapse state
+is still read).
 
 The two on/off axes label themselves with the effect they will have, so the entry
 always says which way it goes: `Go usage: hide statusline` becomes

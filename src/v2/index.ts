@@ -78,13 +78,18 @@ function resolveCredentials(hostKey: string | null, fileConfig: FileConfig = rea
 // v2 keeps credentials in the host database rather than auth.json, and exposes
 // the resolved value to server plugins through the integration domain.
 async function readHostApiKey(ctx: any): Promise<string | null> {
-  try {
-    const connection = await ctx.integration?.connection?.active?.("opencode-go");
-    if (!connection) return null;
-    const value = await ctx.integration.connection.resolve(connection);
-    if (isRecord(value) && value.type === "key") return toNonEmptyString(value.key);
-  } catch {
-    // Fall through to auth.json / env; a host without the domain still works.
+  for (const integrationID of ["opencode-go", "opencode"]) {
+    try {
+      const connection = await ctx.integration?.connection?.active?.(integrationID);
+      if (!connection) continue;
+      const value = await ctx.integration.connection.resolve(connection);
+      if (isRecord(value) && value.type === "key") {
+        const key = toNonEmptyString(value.key);
+        if (key !== null) return key;
+      }
+    } catch {
+      // Try the next integration; a host without the domain still works.
+    }
   }
   return null;
 }

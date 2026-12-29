@@ -865,9 +865,12 @@ export function aggregateModelUsageFromMessages(messages: readonly unknown[]): S
   const byModel = new Map<string, ModelUsage>();
   const sessionIDs: string[] = [];
   for (const entry of messages) {
-    if (!isRecord(entry) || entry.role !== "assistant") continue;
-    const providerID = toNonEmptyString(entry.providerID);
-    const modelID = toNonEmptyString(entry.modelID);
+    if (!isRecord(entry)) continue;
+    if (entry.type === "model-switched" || entry.role === "user" || entry.type === "user") continue;
+    if (entry.role !== "assistant" && entry.type !== "assistant") continue;
+    const nestedModel = isRecord(entry.model) ? entry.model : null;
+    const providerID = toNonEmptyString(entry.providerID) ?? toNonEmptyString(nestedModel?.providerID);
+    const modelID = toNonEmptyString(entry.modelID) ?? toNonEmptyString(nestedModel?.id);
     if (providerID === null || modelID === null) continue;
     const parsed = parseUsageTotals(entry);
     const key = `${providerID}/${modelID}`;
