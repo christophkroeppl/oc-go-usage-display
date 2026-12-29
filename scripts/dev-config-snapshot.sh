@@ -16,6 +16,7 @@ RELS=(
 KILO_RELS=(
   "kilo.json" "tui.json"
   "plugins/oc-go-usage-display.kilo.ts" "plugins/oc-go-usage-display.kilo.tsx"
+  "oc-go-usage-display.json" "oc-go-usage-display-cache.json"
 )
 MODE="${1:-}"; shift || true
 BACKUP_DIR=""; CONFIG_DIR_ARG=""; KILO_CONFIG_DIR_ARG=""
@@ -40,14 +41,14 @@ log() { printf '[snapshot] %s\n' "$*" >&2; }
 abspath() {
   case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "${PWD:-$(pwd)}" "$1" ;; esac
 }
-take_arg() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 requires a value"; }
+take_arg() { [[ $# -ge 2 && "$2" =~ [^[:space:]] && "$2" != -* ]] || die "$1 requires a value"; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --backup-dir=*|--snapshot=*) [[ -n "${1#*=}" ]] || die "$1 requires a value"; BACKUP_DIR="${1#*=}"; shift ;;
+    --backup-dir=*|--snapshot=*) [[ "${1#*=}" =~ [^[:space:]] ]] || die "$1 requires a value"; BACKUP_DIR="${1#*=}"; shift ;;
     --backup-dir|--snapshot) take_arg "$1" "${2:-}"; BACKUP_DIR="$2"; shift 2 ;;
-    --config-dir=*) [[ -n "${1#*=}" ]] || die "$1 requires a value"; CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --config-dir=*) [[ "${1#*=}" =~ [^[:space:]] ]] || die "$1 requires a value"; CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --config-dir) take_arg "$1" "${2:-}"; CONFIG_DIR_ARG="$2"; shift 2 ;;
-    --kilo-config-dir=*) [[ -n "${1#*=}" ]] || die "$1 requires a value"; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --kilo-config-dir=*) [[ "${1#*=}" =~ [^[:space:]] ]] || die "$1 requires a value"; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --kilo-config-dir) take_arg "$1" "${2:-}"; KILO_CONFIG_DIR_ARG="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown flag '$1' (see --help)" ;;
@@ -82,6 +83,7 @@ if [[ "$MODE" == "save" ]]; then
   BACKUP_ABS="$(abspath "$BACKUP_DIR")"
   case "$BACKUP_ABS" in ""|/|//) die "refusing unsafe backup dir '$BACKUP_DIR'" ;; esac
   [[ "$BACKUP_ABS" != "$CONFIG_ABS" ]] || die "backup dir must differ from config dir"
+  [[ "$BACKUP_ABS" != "$KILO_CONFIG_ABS" ]] || die "backup dir must differ from kilo config dir"
   SNAPSHOT="$BACKUP_ABS/$(date +%Y%m%d-%H%M%S)-$$"
   mkdir -p "$SNAPSHOT/files"
   : > "$SNAPSHOT/manifest"

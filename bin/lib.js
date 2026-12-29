@@ -691,6 +691,10 @@ function adoptLegacyV1Files(configDir) {
   dedupeLegacySpecsAcrossFiles(configDir);
 }
 
+function entryHasOptions(entry) {
+  return (Array.isArray(entry) && entry.length > 1) || (isRecord(entry) && "options" in entry);
+}
+
 function dedupeLegacySpecsAcrossFiles(configDir) {
   const files = ["opencode.jsonc", "opencode.json", "tui.json"].map((fileName) =>
     path.join(configDir, fileName),
@@ -713,26 +717,23 @@ function dedupeLegacySpecsAcrossFiles(configDir) {
         const spec = entrySpec(entry);
         if (spec === null || path.resolve(configDir, spec) !== ownResolved) continue;
         if (firstFile === null) firstFile = filePath;
-        const hasOptions =
-          (Array.isArray(entry) && entry.length > 1) || (isRecord(entry) && "options" in entry);
-        if (hasOptions && keeperFile === null) keeperFile = filePath;
+        if (entryHasOptions(entry) && keeperFile === null) keeperFile = filePath;
       }
     }
     if (firstFile === null) continue;
     if (keeperFile === null) keeperFile = firstFile;
-    let kept = false;
     for (const filePath of files) {
-      repairEdit(filePath, "plugin", (plugins) =>
-        plugins.filter((entry) => {
+      repairEdit(filePath, "plugin", (plugins) => {
+        const isOwn = (entry) => {
           const spec = entrySpec(entry);
-          if (spec === null || path.resolve(configDir, spec) !== ownResolved) return true;
-          if (filePath === keeperFile && !kept) {
-            kept = true;
-            return true;
-          }
-          return false;
-        }),
-      );
+          return spec !== null && path.resolve(configDir, spec) === ownResolved;
+        };
+        let keeperIndex = plugins.findIndex((entry) => isOwn(entry) && entryHasOptions(entry));
+        if (keeperIndex === -1) keeperIndex = plugins.findIndex(isOwn);
+        return plugins.filter(
+          (entry, index) => !isOwn(entry) || (filePath === keeperFile && index === keeperIndex),
+        );
+      });
     }
   }
 }
@@ -741,18 +742,24 @@ function rewriteConfigSpecs(configDir, fileName, key, replacements) {
   const filePath = path.join(configDir, fileName);
   const ownNewSpecs = new Set(replacements.values());
   repairEdit(filePath, key, (plugins) => {
-    const seen = new Set();
-    const next = [];
-    for (const entry of plugins) {
-      const rewritten = rewriteConfigSpec(configDir, entry, replacements);
-      const spec = entrySpec(rewritten);
-      if (spec !== null && ownNewSpecs.has(spec)) {
-        if (seen.has(spec)) continue;
-        seen.add(spec);
-      }
-      next.push(rewritten);
+    const rewritten = plugins.map((entry) => rewriteConfigSpec(configDir, entry, replacements));
+    // One entry per own spec: the first that carries options (the user's
+    // toggles live there), else the first.
+    const keepers = new Map();
+    for (const entry of rewritten) {
+      const spec = entrySpec(entry);
+      if (spec === null || !ownNewSpecs.has(spec)) continue;
+      const kept = keepers.get(spec);
+      if (kept === undefined || (!entryHasOptions(kept) && entryHasOptions(entry))) keepers.set(spec, entry);
     }
-    return next;
+    const emitted = new Set();
+    return rewritten.filter((entry) => {
+      const spec = entrySpec(entry);
+      if (spec === null || !ownNewSpecs.has(spec)) return true;
+      if (entry !== keepers.get(spec) || emitted.has(spec)) return false;
+      emitted.add(spec);
+      return true;
+    });
   });
 }
 

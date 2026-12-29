@@ -979,3 +979,26 @@ test("a record-form tui.json entry keeps its form, extra fields and options", ()
     tmp.cleanup();
   }
 });
+
+test("legacy dedupe inside one file keeps the entry that carries the options", () => {
+  const legacy = "./plugins/oc-go-usage-display.tsx";
+  const nested = "./plugins/oc-go-usage-display-v1/oc-go-usage-display.tsx";
+  for (const plugin of [
+    [legacy, [legacy, { sidebar: false }]],
+    [nested, [legacy, { sidebar: false }]],
+    [path.posix.normalize(nested), [nested, { sidebar: false }]],
+  ]) {
+    const tmp = makeTempDir();
+    try {
+      const file = path.join(tmp.dir, "tui.json");
+      fs.writeFileSync(file, JSON.stringify({ plugin: [...plugin, "other"] }));
+      linkPluginFiles(REPO_DIR, tmp.dir, "copy");
+      assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")).plugin, [
+        [nested, { sidebar: false }],
+        "other",
+      ]);
+    } finally {
+      tmp.cleanup();
+    }
+  }
+});

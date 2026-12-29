@@ -60,43 +60,40 @@ Restore after testing:
 EOF
 }
 
+# A flag value must hold something other than blanks and must not be the next
+# flag, matching what the CLI itself accepts.
+need_value() {
+  [[ "$2" =~ [^[:space:]] && "$2" != --* ]] || { echo "error: $1 requires a value" >&2; exit 1; }
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --branch=*) [[ -n "${1#*=}" ]] || { echo "error: --branch requires a value" >&2; exit 1; }; BRANCH="${1#*=}"; shift ;;
-    --branch) BRANCH="${2:?--branch requires a value}"; shift 2 ;;
-    --workflow=*) [[ -n "${1#*=}" ]] || { echo "error: --workflow requires a value" >&2; exit 1; }; WORKFLOW="${1#*=}"; shift ;;
-    --workflow) WORKFLOW="${2:?--workflow requires a value}"; shift 2 ;;
-    --run-id=*) [[ -n "${1#*=}" ]] || { echo "error: --run-id requires a value" >&2; exit 1; }; RUN_ID="${1#*=}"; shift ;;
-    --run-id) RUN_ID="${2:?--run-id requires a value}"; shift 2 ;;
-    --dir=*) [[ -n "${1#*=}" ]] || { echo "error: --dir requires a value" >&2; exit 1; }; DIR="${1#*=}"; shift ;;
-    --dir) DIR="${2:?--dir requires a value}"; shift 2 ;;
+    --branch=*) need_value --branch "${1#*=}"; BRANCH="${1#*=}"; shift ;;
+    --branch) need_value "$1" "${2:-}"; BRANCH="$2"; shift 2 ;;
+    --workflow=*) need_value --workflow "${1#*=}"; WORKFLOW="${1#*=}"; shift ;;
+    --workflow) need_value "$1" "${2:-}"; WORKFLOW="$2"; shift 2 ;;
+    --run-id=*) need_value --run-id "${1#*=}"; RUN_ID="${1#*=}"; shift ;;
+    --run-id) need_value "$1" "${2:-}"; RUN_ID="$2"; shift 2 ;;
+    --dir=*) need_value --dir "${1#*=}"; DIR="${1#*=}"; shift ;;
+    --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --clean) CLEAN=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --backup-dir=*) [[ -n "${1#*=}" ]] || { echo "error: --backup-dir requires a value" >&2; exit 1; }; BACKUP_DIR="${1#*=}"; shift ;;
+    --backup-dir=*) need_value --backup-dir "${1#*=}"; BACKUP_DIR="${1#*=}"; shift ;;
     --backup-dir)
-      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
-        echo "error: --backup-dir requires a value" >&2
-        exit 1
-      fi
+      need_value "$1" "${2:-}"
       BACKUP_DIR="$2"
       shift 2
       ;;
-    --config-dir=*) [[ -n "${1#*=}" ]] || { echo "error: --config-dir requires a value" >&2; exit 1; }; CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --config-dir=*) need_value --config-dir "${1#*=}"; CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --config-dir)
-      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
-        echo "error: --config-dir requires a value" >&2
-        exit 1
-      fi
+      need_value "$1" "${2:-}"
       CONFIG_DIR_ARG="$2"
       shift 2
       ;;
-    --kilo-config-dir=*) [[ -n "${1#*=}" ]] || { echo "error: --kilo-config-dir requires a value" >&2; exit 1; }; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --kilo-config-dir=*) need_value --kilo-config-dir "${1#*=}"; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --kilo-config-dir)
-      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
-        echo "error: --kilo-config-dir requires a value" >&2
-        exit 1
-      fi
+      need_value "$1" "${2:-}"
       KILO_CONFIG_DIR_ARG="$2"
       shift 2
       ;;
@@ -107,19 +104,13 @@ while [[ $# -gt 0 ]]; do
       fi
       INIT_ARGS+=("$1"); shift ;;
     --sidebar|--statusline)
-      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
-        echo "error: $1 requires a value (0/1)" >&2
-        exit 1
-      fi
+      need_value "$1" "${2:-}"
       INIT_ARGS+=("$1=$2")
       shift 2
       ;;
-    --target=*) [[ -n "${1#*=}" ]] || { echo "error: --target requires a value" >&2; exit 1; }; TARGET_ARG="${1#*=}"; shift ;;
+    --target=*) need_value --target "${1#*=}"; TARGET_ARG="${1#*=}"; shift ;;
     --target)
-      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
-        echo "error: --target requires a value (opencode|opencode-v2|kilo|all)" >&2
-        exit 1
-      fi
+      need_value "$1" "${2:-}"
       TARGET_ARG="$2"
       shift 2
       ;;
@@ -291,15 +282,17 @@ fi
 echo "config snapshot: $SNAPSHOT_DIR"
 
 print_reminder() {
-  local restore_cmd="scripts/dev-config-snapshot.sh restore --backup-dir $SNAPSHOT_DIR"
-  local fallback_cmd="bunx -p oc-go-usage-display@latest oc-go-usage-display-init --copy"
+  # %q keeps the commands copy-pasteable when a path holds spaces.
+  local restore_cmd fallback_cmd
+  restore_cmd="$(printf '%q restore --backup-dir %q' "$SNAPSHOT_SCRIPT" "$SNAPSHOT_DIR")"
+  fallback_cmd="bunx -p oc-go-usage-display@latest oc-go-usage-display-init --copy"
   if [[ -n "$CONFIG_DIR_ARG" ]]; then
-    restore_cmd+=" --config-dir $CONFIG_DIR_ARG"
-    fallback_cmd+=" --config-dir $CONFIG_DIR_ARG"
+    restore_cmd+="$(printf ' --config-dir %q' "$CONFIG_DIR_ARG")"
+    fallback_cmd+="$(printf ' --config-dir %q' "$CONFIG_DIR_ARG")"
   fi
-  restore_cmd+=" --kilo-config-dir $RESOLVED_KILO_DIR"
+  restore_cmd+="$(printf ' --kilo-config-dir %q' "$RESOLVED_KILO_DIR")"
   if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then
-    fallback_cmd+=" --kilo-config-dir $KILO_CONFIG_DIR_ARG"
+    fallback_cmd+="$(printf ' --kilo-config-dir %q' "$KILO_CONFIG_DIR_ARG")"
   fi
   printf '\n%s\n' "----------------------------------------------------------------"
   echo "To restore your previous OpenCode config:"

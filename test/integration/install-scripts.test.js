@@ -179,6 +179,9 @@ test("install.sh and install-dev.sh reject empty flag values before doing anythi
       [path.join(REPO_DIR, "install-dev.sh"), ["--kilo-config-dir="]],
       [path.join(REPO_DIR, "install-dev.sh"), ["--target="]],
       [path.join(REPO_DIR, "install-dev.sh"), ["--sidebar", ""]],
+      [path.join(REPO_DIR, "install-dev.sh"), ["--config-dir", "   "]],
+      [path.join(REPO_DIR, "install-dev.sh"), ["--target=   "]],
+      [path.join(REPO_DIR, "install-dev.sh"), ["--branch", "--workflow"]],
     ]) {
       const result = spawnSync("bash", [script, ...args], {
         cwd: tmp.dir,

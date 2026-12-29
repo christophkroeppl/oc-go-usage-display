@@ -258,6 +258,8 @@ test("dev-config-snapshot: the kilo root round-trips when its dir is given", () 
       manifest(snapshot).join("\n"),
     );
     assert.ok(manifest(snapshot).includes("absent\tkilo/plugins/oc-go-usage-display.kilo.ts"));
+    assert.ok(manifest(snapshot).includes("absent\tkilo/oc-go-usage-display.json"));
+    assert.ok(manifest(snapshot).includes("absent\tkilo/oc-go-usage-display-cache.json"));
 
     fs.writeFileSync(path.join(kiloDir, "kilo.json"), "{}\n");
     fs.rmSync(path.join(kiloDir, "tui.json"));
