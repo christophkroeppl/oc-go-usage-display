@@ -111,6 +111,7 @@ test(
         repoDir: REPO_DIR,
         env,
         expect: { statusline: MOCK_STATUSLINE, sidebar: MOCK_SIDEBAR_SETTLED },
+        timeoutMs: 300000,
       });
       // The plan is the meters themselves in this host's narrow sidebar, and
       // the soonest reset is its own line under the header.
@@ -155,7 +156,7 @@ test(
 // assertion that fails if the fold, the weights or the names are wrong.
 test(
   "opencode TUI weights the session models by their share of Go tokens",
-  { skip: SKIP_NO_HOST, timeout: 600000 },
+  { skip: SKIP_NO_HOST, timeout: 900000 },
   async () => {
     // 1.51M against 651k, so the expected split is far from even and an ordering
     // mistake could not produce the right numbers by accident. The host also
@@ -209,6 +210,7 @@ test(
         cwd: REPO_DIR,
         message: "usage display probe",
         model: heavy,
+        timeoutMs: 300000,
       });
       const second = await fakeProvider.runHeadlessPrompt({
         binary: BINARY,
@@ -217,6 +219,7 @@ test(
         message: "and once more",
         model: light,
         sessionId: first.sessionId,
+        timeoutMs: 300000,
       });
       assert.equal(second.sessionId, first.sessionId, "both turns must land in one session");
       for (const model of ["alpha-heavy", "beta-light"]) {

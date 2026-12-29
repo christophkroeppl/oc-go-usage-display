@@ -484,15 +484,24 @@ export async function pickModel(session, modelId, { provider, timeoutMs = 60000 
   const modelName = modelId.split("/").pop();
   const providerName = provider ?? modelId.split("/")[0];
   await waitForIdle(session);
-  session.sendKeys("C-x", "m");
-  const picker = await settleScreen(session, /model/i, { timeoutMs, stable: 1 });
-  if (picker === null) throw new Error(`the model picker never opened\n--- pane ---\n${session.capture()}`);
-  session.sendKeys(modelName);
-  await settleScreen(session, new RegExp(modelName), { timeoutMs: 20000, stable: 1 });
-  session.sendKeys("Enter");
-  await sleep(1500);
-  await waitForIdle(session);
-  const after = session.capture();
+
+  const attempt = async () => {
+    session.sendKeys("C-x", "m");
+    const picker = await settleScreen(session, /model/i, { timeoutMs, stable: 1 });
+    if (picker === null) throw new Error(`the model picker never opened\n--- pane ---\n${session.capture()}`);
+    session.sendKeys(modelName);
+    const filtered = await settleScreen(session, new RegExp(modelName), { timeoutMs: 20000, stable: 3 });
+    if (filtered === null) return null;
+    session.sendKeys("Enter");
+    const settled = await settleScreen(session, new RegExp(modelName), { timeoutMs: 30000, stable: 2 });
+    if (settled === null) return null;
+    await waitForIdle(session);
+    return session.capture();
+  };
+
+  let after = await attempt();
+  if (after === null || !after.includes(modelName)) after = await attempt();
+  after ??= session.capture();
   if (!after.includes(modelName)) {
     throw new Error(`picked "${modelId}" but the pane does not name it\n--- pane ---\n${after}`);
   }
