@@ -49,6 +49,9 @@ for (const dir of ["home", "xdg-config", "xdg-data", "opencode-config", "kilo-co
 fs.symlinkSync(path.join(REPO_DIR, "node_modules"), path.join(TMP_ROOT, "node_modules"), "dir");
 after(() => fs.rmSync(TMP_ROOT, { recursive: true, force: true }));
 
+// @opentui/core ships separate glibc and musl renderers and defaults to glibc.
+// The test container is Alpine, so pick musl there before anything loads it.
+if (fs.existsSync("/etc/alpine-release")) process.env.OPENTUI_LIBC ??= "musl";
 const esbuild = await import("esbuild");
 
 // Bundle one source entry exactly as `scripts/build-plugins.mjs` bundles for
@@ -1150,6 +1153,17 @@ test("round2: a hanging switch times out and does not block the chain", async ()
     return true;
   };
   assert.equal(await syncHostPanelOwnership(stub.api, PANEL_ID, true, { timeoutMs: 60 }), true, "the next sync runs freely behind the abandoned one");
+});
+
+test("a switch timeout frees the chain even when the host log hangs too", async () => {
+  const stub = makePanelStub({ enabled: true });
+  stub.api.client.app.log = () => new Promise(() => {});
+  stub.api.plugins.deactivate = () => new Promise(() => {});
+  const outcome = await Promise.race([
+    syncHostPanelOwnership(stub.api, PANEL_ID, false, { timeoutMs: 40 }).then(() => "settled"),
+    new Promise((resolve) => setTimeout(() => resolve("stuck"), 2000)),
+  ]);
+  assert.equal(outcome, "settled");
 });
 
 test("round2: dispose restore enqueues last behind an in-flight switch, and later ordinary syncs return early", async () => {

@@ -863,7 +863,9 @@ async function switchHostPanelWithin(
   ]);
   if (timer !== undefined) clearTimeout(timer);
   if (outcome === "timeout") {
-    await logUsageError(
+    // Not awaited: a host that hangs on the switch may hang on the log too, and
+    // the timeout exists precisely so the chain keeps moving.
+    void logUsageError(
       api,
       `Host ${pluginId} panel switch timed out after ${timeoutMs}ms; continuing without it`,
     );
@@ -943,7 +945,7 @@ async function drainHostPanelChain(
       try {
         enabled = await runHostPanelSyncOnce(api, pluginId, want, chain.absentFlagIsOurs, chain.timeoutMs);
       } catch (error) {
-        await logUsageError(
+        void logUsageError(
           api,
           `Host ${pluginId} panel ownership sync failed: ${error instanceof Error ? error.message : String(error)}`,
         );
