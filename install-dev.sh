@@ -30,6 +30,7 @@ CLEAN=0
 DRY_RUN=0
 BACKUP_DIR=""
 CONFIG_DIR_ARG=""
+KILO_CONFIG_DIR_ARG=""
 TARGET_ARG=""
 INIT_ARGS=()
 
@@ -43,12 +44,14 @@ Usage: install-dev.sh [options]
   --dir <path>           download dir (default: ./tmp-dev)
   --force, --clean       allow/replace a non-empty download dir
   --dry-run              stop after download + tarball sanity check
-  --target <host>        passthrough to oc-go-usage-display-init: opencode|kilo|all.
+  --target <host>        passthrough to oc-go-usage-display-init: opencode|opencode-v2|kilo|all.
                          Skips the host prompt; without it an interactive terminal
                          is asked which host(s) to install into.
   --sidebar=0/1          passthrough to oc-go-usage-display-init
   --statusline=0/1       passthrough to oc-go-usage-display-init
-  --config-dir <path>    opencode config dir (default: $OPENCODE_CONFIG_DIR or ~/.config/opencode)
+  --config-dir <path>    opencode config dir (default: $OPENCODE_CONFIG_DIR or $XDG_CONFIG_HOME/opencode or ~/.config/opencode)
+  --kilo-config-dir <path>
+                         kilo config dir (default: $KILO_CONFIG_DIR or $XDG_CONFIG_HOME/kilo or ~/.config/kilo)
   --backup-dir <path>    snapshot root (default: tmp oc-go-usage-display-backup)
   -h, --help             show this help
 
@@ -59,48 +62,62 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --branch=*) BRANCH="${1#*=}"; shift ;;
+    --branch=*) [[ -n "${1#*=}" ]] || { echo "error: --branch requires a value" >&2; exit 1; }; BRANCH="${1#*=}"; shift ;;
     --branch) BRANCH="${2:?--branch requires a value}"; shift 2 ;;
-    --workflow=*) WORKFLOW="${1#*=}"; shift ;;
+    --workflow=*) [[ -n "${1#*=}" ]] || { echo "error: --workflow requires a value" >&2; exit 1; }; WORKFLOW="${1#*=}"; shift ;;
     --workflow) WORKFLOW="${2:?--workflow requires a value}"; shift 2 ;;
-    --run-id=*) RUN_ID="${1#*=}"; shift ;;
+    --run-id=*) [[ -n "${1#*=}" ]] || { echo "error: --run-id requires a value" >&2; exit 1; }; RUN_ID="${1#*=}"; shift ;;
     --run-id) RUN_ID="${2:?--run-id requires a value}"; shift 2 ;;
-    --dir=*) DIR="${1#*=}"; shift ;;
+    --dir=*) [[ -n "${1#*=}" ]] || { echo "error: --dir requires a value" >&2; exit 1; }; DIR="${1#*=}"; shift ;;
     --dir) DIR="${2:?--dir requires a value}"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --clean) CLEAN=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --backup-dir=*) BACKUP_DIR="${1#*=}"; shift ;;
+    --backup-dir=*) [[ -n "${1#*=}" ]] || { echo "error: --backup-dir requires a value" >&2; exit 1; }; BACKUP_DIR="${1#*=}"; shift ;;
     --backup-dir)
-      if [[ $# -lt 2 || "$2" == --* ]]; then
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
         echo "error: --backup-dir requires a value" >&2
         exit 1
       fi
       BACKUP_DIR="$2"
       shift 2
       ;;
-    --config-dir=*) CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --config-dir=*) [[ -n "${1#*=}" ]] || { echo "error: --config-dir requires a value" >&2; exit 1; }; CONFIG_DIR_ARG="${1#*=}"; shift ;;
     --config-dir)
-      if [[ $# -lt 2 || "$2" == --* ]]; then
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
         echo "error: --config-dir requires a value" >&2
         exit 1
       fi
       CONFIG_DIR_ARG="$2"
       shift 2
       ;;
-    --sidebar=*|--statusline=*) INIT_ARGS+=("$1"); shift ;;
+    --kilo-config-dir=*) [[ -n "${1#*=}" ]] || { echo "error: --kilo-config-dir requires a value" >&2; exit 1; }; KILO_CONFIG_DIR_ARG="${1#*=}"; shift ;;
+    --kilo-config-dir)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo "error: --kilo-config-dir requires a value" >&2
+        exit 1
+      fi
+      KILO_CONFIG_DIR_ARG="$2"
+      shift 2
+      ;;
+    --sidebar=*|--statusline=*)
+      if [[ "${1#*=}" =~ ^[[:space:]]*$ ]]; then
+        echo "error: ${1%%=*} requires a value (0/1)" >&2
+        exit 1
+      fi
+      INIT_ARGS+=("$1"); shift ;;
     --sidebar|--statusline)
-      if [[ $# -lt 2 || "$2" == --* ]]; then
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
         echo "error: $1 requires a value (0/1)" >&2
         exit 1
       fi
       INIT_ARGS+=("$1=$2")
       shift 2
       ;;
-    --target=*) TARGET_ARG="${1#*=}"; shift ;;
+    --target=*) [[ -n "${1#*=}" ]] || { echo "error: --target requires a value" >&2; exit 1; }; TARGET_ARG="${1#*=}"; shift ;;
     --target)
-      if [[ $# -lt 2 || "$2" == --* ]]; then
-        echo "error: --target requires a value (opencode|kilo|all)" >&2
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo "error: --target requires a value (opencode|opencode-v2|kilo|all)" >&2
         exit 1
       fi
       TARGET_ARG="$2"
@@ -237,10 +254,25 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
+if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then
+  RESOLVED_KILO_DIR="$KILO_CONFIG_DIR_ARG"
+elif [[ -n "${KILO_CONFIG_DIR:-}" ]]; then
+  RESOLVED_KILO_DIR="$KILO_CONFIG_DIR"
+elif [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+  RESOLVED_KILO_DIR="${XDG_CONFIG_HOME:-}/kilo"
+else
+  RESOLVED_KILO_DIR="${HOME:-}/.config/kilo"
+fi
+
 CONFIG_FORWARD=()
 if [[ -n "$CONFIG_DIR_ARG" ]]; then
   CONFIG_FORWARD=(--config-dir "$CONFIG_DIR_ARG")
 fi
+KILO_CONFIG_FORWARD=()
+if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then
+  KILO_CONFIG_FORWARD=(--kilo-config-dir "$KILO_CONFIG_DIR_ARG")
+fi
+SNAPSHOT_KILO_FORWARD=(--kilo-config-dir "$RESOLVED_KILO_DIR")
 TARGET_FORWARD=()
 if [[ -n "$TARGET_ARG" ]]; then
   TARGET_FORWARD=(--target "$TARGET_ARG")
@@ -252,7 +284,7 @@ fi
 
 # Fail closed: abort before any mutation if the snapshot cannot be taken.
 SNAPSHOT_DIR=""
-if ! SNAPSHOT_DIR="$("$SNAPSHOT_SCRIPT" save ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} ${BACKUP_FORWARD[@]+"${BACKUP_FORWARD[@]}"})"; then
+if ! SNAPSHOT_DIR="$("$SNAPSHOT_SCRIPT" save ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} "${SNAPSHOT_KILO_FORWARD[@]}" ${BACKUP_FORWARD[@]+"${BACKUP_FORWARD[@]}"})"; then
   echo "error: config snapshot failed, refusing to install (nothing was changed)" >&2
   exit 1
 fi
@@ -264,6 +296,10 @@ print_reminder() {
   if [[ -n "$CONFIG_DIR_ARG" ]]; then
     restore_cmd+=" --config-dir $CONFIG_DIR_ARG"
     fallback_cmd+=" --config-dir $CONFIG_DIR_ARG"
+  fi
+  restore_cmd+=" --kilo-config-dir $RESOLVED_KILO_DIR"
+  if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then
+    fallback_cmd+=" --kilo-config-dir $KILO_CONFIG_DIR_ARG"
   fi
   printf '\n%s\n' "----------------------------------------------------------------"
   echo "To restore your previous OpenCode config:"
@@ -296,10 +332,10 @@ install_dev() {
       exit 1
     fi
     echo "installing from: $pkg_dir"
-    node "$bin_dir/oc-go-usage-display-init.js" --copy ${TARGET_FORWARD[@]+"${TARGET_FORWARD[@]}"} ${INIT_ARGS[@]+"${INIT_ARGS[@]}"} ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} || exit 1
-    node "$bin_dir/oc-go-usage-display-show.js" --json ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} \
+    node "$bin_dir/oc-go-usage-display-init.js" --copy ${TARGET_FORWARD[@]+"${TARGET_FORWARD[@]}"} ${INIT_ARGS[@]+"${INIT_ARGS[@]}"} ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} ${KILO_CONFIG_FORWARD[@]+"${KILO_CONFIG_FORWARD[@]}"} || exit 1
+    node "$bin_dir/oc-go-usage-display-show.js" --json ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} ${KILO_CONFIG_FORWARD[@]+"${KILO_CONFIG_FORWARD[@]}"} \
       || echo "warning: show --json failed (best-effort)"
-    node "$bin_dir/oc-go-usage-display-status.js" ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} \
+    node "$bin_dir/oc-go-usage-display-status.js" ${CONFIG_FORWARD[@]+"${CONFIG_FORWARD[@]}"} ${KILO_CONFIG_FORWARD[@]+"${KILO_CONFIG_FORWARD[@]}"} \
       || echo "warning: status failed (best-effort)"
   )
 }

@@ -96,20 +96,29 @@ Flow:
    (plus best-effort `show --json` and `status`),
 6. print the restore command and the published fallback.
 
-Snapshot paths (relative to the config dir): `opencode.jsonc`, `tui.json`,
-`cli.json`, `plugins/oc-go-usage-display.ts`, `plugins/oc-go-usage-display.tsx`,
+Snapshot paths (relative to the opencode config dir): `opencode.jsonc`,
+`opencode.json`, `tui.json`, `cli.json`, `plugins/oc-go-usage-display.ts`,
+`plugins/oc-go-usage-display.tsx`,
 `plugins/oc-go-usage-display-v1/oc-go-usage-display.ts`,
 `plugins/oc-go-usage-display-v1/oc-go-usage-display.tsx`,
+`plugins/oc-go-usage-display.v2.ts`, `plugins/oc-go-usage-display.v2.tui.ts`,
 `plugins/oc-go-usage-display/index.ts`, `plugins/oc-go-usage-display/tui.ts`,
-`oc-go-usage-display.json`, `oc-go-usage-display-cache.json`. The two flat
-plugin paths are snapshot entries only: they are the pre-split v1 layout, and a
-restore still has to put them back if that is what the machine had.
+`oc-go-usage-display.json`, `oc-go-usage-display-cache.json`. The flat plugin
+paths are snapshot entries only: they are the pre-split layouts, and a restore
+still has to put them back if that is what the machine had. The Kilo root is
+snapshotted too when `--kilo-config-dir` is passed (or `KILO_CONFIG_DIR` is
+set; `install-dev.sh` always passes the resolved kilo dir): `kilo.json`,
+`tui.json`, `plugins/oc-go-usage-display.kilo.ts`,
+`plugins/oc-go-usage-display.kilo.tsx`, recorded as `kilo/<path>` manifest
+entries. Manifests written before kilo entries existed restore unchanged.
 
 There is **no auto-restore** — run it yourself when done:
 
 ```sh
 scripts/dev-config-snapshot.sh restore --backup-dir <snapshot path>
-# add --config-dir <path> for a project-scoped install
+# add --config-dir <path> for a project-scoped install, and
+# --kilo-config-dir <path> when the snapshot has kilo entries (install-dev.sh
+# prints the resolved kilo dir in its restore command)
 ```
 
 `restore` copies `present` entries back with their original type/mode and
@@ -123,8 +132,8 @@ package with
 Flags: `--dry-run` (download + sanity check only), `--branch` (default
 `develop`), `--workflow` (default `dev-build.yml`), `--run-id`, `--dir`,
 `--force` / `--clean` (replace a non-empty download dir), `--target`,
-`--sidebar=0/1`, `--statusline=0/1`, `--config-dir`, `--backup-dir`. The npm-init
-surface also takes `--target opencode|kilo|all` and `--kilo-config-dir` (Kilo
+`--sidebar=0/1`, `--statusline=0/1`, `--config-dir`, `--kilo-config-dir`,
+`--backup-dir`. The npm-init surface also takes `--target` and `--kilo-config-dir` (Kilo
 entries are absolute paths: Kilo does not resolve `./...` against its config dir).
 
 ## The init host prompt
