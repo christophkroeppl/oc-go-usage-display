@@ -128,47 +128,26 @@ gh auth status >/dev/null 2>&1 || {
   exit 1
 }
 
-# `realpath -m` is GNU-only: BusyBox and BSD/macOS ship a realpath without it, so
-# the fallback keys on the call failing, not on the command being absent. It
-# resolves symlinks in whatever part of the path exists, as `-m` does.
 resolve_abs() {
-  local resolved
-  # Captured, not streamed: BusyBox takes `-m` for a file, prints the real one
-  # and only then fails.
-  if resolved="$(realpath -m "$1" 2>/dev/null)"; then
-    printf '%s\n' "$resolved"
-    return
-  fi
-  # Through the environment, because `node` may be bun, whose `-e` numbers its
-  # arguments differently.
-  RESOLVE_ABS_PATH="$1" node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    let head = path.resolve(process.env.RESOLVE_ABS_PATH);
-    const tail = [];
-    for (;;) {
-      try {
-        console.log(path.join(fs.realpathSync(head), ...tail));
-        break;
-      } catch (error) {
-        const parent = path.dirname(head);
-        if (parent === head) throw error;
-        tail.unshift(path.basename(head));
-        head = parent;
-      }
-    }
-  '
+  node "$SCRIPT_DIR/scripts/resolve-path.mjs" "$1"
+}
+
+pin_env_dir() {
+  local name="$1" resolved
+  [[ -n "${!name:-}" ]] || return 0
+  resolved="$(resolve_abs "${!name}")"
+  export "$name=$resolved"
 }
 
 # Last line of defense for --clean/--force: never `rm -rf` a shared or
 # system root. Complements the argument guards below.
 assert_safe_clean_target() {
   local resolved="$1"
-  local refused=("" "/" "//" "/tmp" "$(resolve_abs "${TMPDIR:-${TMP:-/tmp}}")")
-  if [[ -n "${HOME:-}" ]]; then
-    refused+=("$(resolve_abs "$HOME")")
-  fi
-  refused+=("$(resolve_abs ".")")
+  local tmp_root home_root="" cwd_root
+  tmp_root="$(resolve_abs "${TMPDIR:-${TMP:-/tmp}}")"
+  if [[ -n "${HOME:-}" ]]; then home_root="$(resolve_abs "$HOME")"; fi
+  cwd_root="$(resolve_abs ".")"
+  local refused=("" "/" "//" "/tmp" "$tmp_root" "$home_root" "$cwd_root")
   for target in "${refused[@]}"; do
     if [[ "$resolved" == "$target" ]]; then
       echo "error: refusing to remove unsafe directory '$resolved' (choose a dedicated subdir like ./tmp-dev)" >&2
@@ -178,6 +157,7 @@ assert_safe_clean_target() {
 }
 
 RESOLVED_DIR="$(resolve_abs "$DIR")"
+CALLER_DIR="$(resolve_abs ".")"
 
 # Refuse destructive targets for --force/--clean (rm -rf safety).
 if [[ -z "$RESOLVED_DIR" || "$RESOLVED_DIR" == "/" || "$RESOLVED_DIR" == "//" ]]; then
@@ -188,7 +168,7 @@ if [[ -n "${HOME:-}" && "$RESOLVED_DIR" == "$HOME" ]]; then
   echo "error: refusing --dir that is HOME ($HOME)" >&2
   exit 1
 fi
-if [[ "$RESOLVED_DIR" == "$(resolve_abs ".")" ]]; then
+if [[ "$RESOLVED_DIR" == "$CALLER_DIR" ]]; then
   echo "error: refusing --dir that is the current directory (use a subdir like ./tmp-dev)" >&2
   exit 1
 fi
@@ -249,7 +229,6 @@ if [[ "${#TARBALLS[@]}" -ne 1 ]]; then
   echo "error: expected exactly one *.tgz in $DIR, found ${#TARBALLS[@]}" >&2
   exit 1
 fi
-# Absolute, because the install below runs from the script's own directory.
 TARBALL="$(resolve_abs "${TARBALLS[0]}")"
 echo "tarball: $TARBALL"
 
@@ -267,14 +246,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
-# The snapshot runs in the caller's directory and the install in the script's, so
-# a relative config dir would name two different places: the snapshot would not
-# cover the files the install changes. Pin every one before either runs.
 if [[ -n "$CONFIG_DIR_ARG" ]]; then CONFIG_DIR_ARG="$(resolve_abs "$CONFIG_DIR_ARG")"; fi
 if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then KILO_CONFIG_DIR_ARG="$(resolve_abs "$KILO_CONFIG_DIR_ARG")"; fi
-for var in OPENCODE_CONFIG_DIR KILO_CONFIG_DIR XDG_CONFIG_HOME; do
-  if [[ -n "${!var:-}" ]]; then export "$var=$(resolve_abs "${!var}")"; fi
-done
+for var in OPENCODE_CONFIG_DIR KILO_CONFIG_DIR XDG_CONFIG_HOME; do pin_env_dir "$var"; done
 
 if [[ -n "$KILO_CONFIG_DIR_ARG" ]]; then
   RESOLVED_KILO_DIR="$KILO_CONFIG_DIR_ARG"
@@ -342,7 +316,7 @@ install_dev() {
     # peer exactly (1.9.12) while this repo's devDependency resolves to a newer
     # 1.9.x, which aborts a strict install. `--no-save` keeps package.json and
     # bun.lock untouched, so a dev install leaves no trace in the checkout.
-    bun install --no-save --legacy-peer-deps "file:$(resolve_abs "$TARBALL")" || exit 1
+    bun install --no-save --legacy-peer-deps "file:$TARBALL" || exit 1
 
     # Invoke the installed CLI by path. `bunx --no-install <name>` resolves THIS
     # repo's bin of the same name (the root package.json declares it), so it
