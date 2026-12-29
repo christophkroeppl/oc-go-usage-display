@@ -1,7 +1,10 @@
-import { fail } from "./cli-core.js";
+function fail(message) {
+  throw new Error(message.startsWith("oc-go-usage-display: ") ? message : `oc-go-usage-display: ${message}`);
+}
+
 
 export function sanitizeJsonc(text) {
-  const chars = Array.from(text);
+  const chars = text.split("");
   let inString = false;
   let escaped = false;
   let lineComment = false;
@@ -54,22 +57,38 @@ export function sanitizeJsonc(text) {
   }
   inString = false;
   escaped = false;
+  let prevSignificant = null;
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
+      else if (ch === '"') {
+        inString = false;
+        prevSignificant = '"';
+      }
       continue;
     }
     if (ch === '"') {
       inString = true;
       continue;
     }
-    if (ch !== ",") continue;
-    let j = i + 1;
-    while (j < chars.length && /\s/.test(chars[j])) j++;
-    if (chars[j] === "]" || chars[j] === "}") chars[i] = " ";
+    if (/\s/.test(ch)) continue;
+    if (ch === ",") {
+      const valueBefore =
+        prevSignificant !== null &&
+        prevSignificant !== "[" &&
+        prevSignificant !== "{" &&
+        prevSignificant !== "," &&
+        prevSignificant !== ":";
+      if (!valueBefore) throw new Error("cannot parse as JSON/JSONC: unexpected comma");
+      let j = i + 1;
+      while (j < chars.length && /\s/.test(chars[j])) j++;
+      if (chars[j] === "]" || chars[j] === "}") chars[i] = " ";
+      prevSignificant = ",";
+      continue;
+    }
+    prevSignificant = ch;
   }
   return chars.join("");
 }
@@ -130,13 +149,17 @@ function scanValue(text, i) {
 function parseElements(sanitized, arrayStart, arrayEnd, filePath) {
   const elements = [];
   let i = arrayStart + 1;
+  let expectingValue = true;
   while (i < arrayEnd) {
     i = skipWs(sanitized, i);
     if (i >= arrayEnd) break;
     if (sanitized[i] === ",") {
+      if (expectingValue) fail(`cannot parse ${filePath} as JSON/JSONC`);
+      expectingValue = true;
       i++;
       continue;
     }
+    if (!expectingValue) fail(`cannot parse ${filePath} as JSON/JSONC`);
     const start = i;
     const end = scanValue(sanitized, i);
     let value;
@@ -146,18 +169,24 @@ function parseElements(sanitized, arrayStart, arrayEnd, filePath) {
       fail(`cannot parse ${filePath} as JSON/JSONC`);
     }
     elements.push({ start, end, value });
+    expectingValue = false;
     i = end;
   }
   return elements;
 }
 
 export function locateTopLevelArray(text, key, filePath) {
-  const sanitized = sanitizeJsonc(text);
+  let sanitized;
+  try {
+    sanitized = sanitizeJsonc(text);
+  } catch {
+    fail(`cannot parse ${filePath} as JSON/JSONC`);
+  }
   let i = skipWs(sanitized, 0);
   if (sanitized[i] !== "{") fail(`${filePath} is not an object`);
   const objectStart = i;
   i++;
-  const seen = new Set();
+  let seenTarget = false;
   let lastValueEnd = null;
   let objectEnd = sanitized.length - 1;
   let empty = true;
@@ -177,8 +206,8 @@ export function locateTopLevelArray(text, key, filePath) {
     } catch {
       fail(`cannot parse ${filePath} as JSON/JSONC`);
     }
-    if (seen.has(name)) fail(`duplicate top-level key "${name}" in ${filePath}`);
-    seen.add(name);
+    if (name === key && seenTarget) fail(`duplicate top-level key "${name}" in ${filePath}`);
+    if (name === key) seenTarget = true;
     empty = false;
     i = skipWs(sanitized, keyEnd);
     if (sanitized[i] !== ":") fail(`cannot parse ${filePath} as JSON/JSONC`);
@@ -264,6 +293,20 @@ function indentOf(text) {
   return match ? match[1] : "  ";
 }
 
+function verifyEdited(originalText, resultText, key, nextValues, filePath) {
+  let expected;
+  let actual;
+  try {
+    expected = { ...parseJsonc(originalText, filePath), [key]: nextValues };
+    actual = parseJsonc(resultText, filePath);
+  } catch {
+    fail(`edited ${filePath} failed verification; file left unchanged`);
+  }
+  if (serialized(actual) !== serialized(expected)) {
+    fail(`edited ${filePath} failed verification; file left unchanged`);
+  }
+}
+
 export function editTopLevelArrayText(text, key, filePath, updater) {
   const located = locateTopLevelArray(text, key, filePath);
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
@@ -285,7 +328,9 @@ export function editTopLevelArrayText(text, key, filePath, updater) {
       insertAt = located.lastValueEnd;
       insertion = `,${newline}${indent}${entryText}`;
     }
-    return { text: text.slice(0, insertAt) + insertion + text.slice(insertAt), changed: true };
+    const resultText = text.slice(0, insertAt) + insertion + text.slice(insertAt);
+    verifyEdited(text, resultText, key, next, filePath);
+    return { text: resultText, changed: true };
   }
   const elements = located.elements;
   const oldValues = elements.map((element) => element.value);
@@ -312,18 +357,23 @@ export function editTopLevelArrayText(text, key, filePath, updater) {
         replacement: joined,
       });
     } else if (oldSlice.length > 0) {
+      const commaBetween = (from, to) => {
+        const at = located.sanitized.indexOf(",", from);
+        return at !== -1 && at < to ? at : null;
+      };
+      const removeCommaAt = (at) => {
+        if (at !== null) edits.push({ start: at, end: at + 1, replacement: "" });
+      };
+      for (const idx of oldSlice) {
+        edits.push({ start: elements[idx].start, end: elements[idx].end, replacement: "" });
+      }
+      for (let k = 0; k + 1 < oldSlice.length; k++) {
+        removeCommaAt(commaBetween(elements[oldSlice[k]].end, elements[oldSlice[k + 1]].start));
+      }
       if (oldPrev >= 0) {
-        edits.push({
-          start: elements[oldPrev].end,
-          end: elements[oldSlice[oldSlice.length - 1]].end,
-          replacement: "",
-        });
+        removeCommaAt(commaBetween(elements[oldPrev].end, elements[oldSlice[0]].start));
       } else if (oldNext < oldValues.length) {
-        edits.push({
-          start: elements[oldSlice[0]].start,
-          end: elements[oldNext].start,
-          replacement: "",
-        });
+        removeCommaAt(commaBetween(elements[oldSlice[oldSlice.length - 1]].end, elements[oldNext].start));
       } else {
         const lastEnd = elements[oldSlice[oldSlice.length - 1]].end;
         let scan = lastEnd;
@@ -344,12 +394,7 @@ export function editTopLevelArrayText(text, key, filePath, updater) {
           }
           break;
         }
-        const end = text[scan] === "," ? scan + 1 : lastEnd;
-        edits.push({
-          start: elements[oldSlice[0]].start,
-          end,
-          replacement: "",
-        });
+        if (text[scan] === ",") edits.push({ start: scan, end: scan + 1, replacement: "" });
       }
     } else if (oldPrev >= 0) {
       edits.push({
@@ -372,5 +417,6 @@ export function editTopLevelArrayText(text, key, filePath, updater) {
   for (const edit of edits) {
     result = result.slice(0, edit.start) + edit.replacement + result.slice(edit.end);
   }
+  verifyEdited(text, result, key, nextValues, filePath);
   return { text: result, changed: result !== text };
 }
